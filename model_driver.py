@@ -69,7 +69,10 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
     running_time = time.time()
     parameters_module = importlib.import_module(f'parameters_{catchment}')
     parameters = parameters_module.parameters
-    pgen, _, _, _ = parameters(folder, soil_params=psoil)
+    if psoil is None:
+        pgen, _, _, _ = parameters(folder)
+    else:
+        pgen, _, _, _ = parameters(folder, soil_params=psoil)
     pgen['mask'] = catchment_no
 
     # load and process parameters

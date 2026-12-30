@@ -1203,7 +1203,7 @@ def initialize_netcdf_spinup(pgen, cmask, filepath, filename, description, gisin
                 ['canopy_snow_water_equivalent', 'snow water equivalent [mm]'],
                 ['bucket_water_storage_top', 'bucket water storage (top) [mm d-1]'],
                 ['bucket_water_storage_root', 'bucket water storage (root) [mm d-1]'],
-                ['soil_ground_water_level', 'ground water level [m]']
+                ['deep_ground_water_level', 'ground water level [m]']
                 ]
             }
     # TOP run
@@ -1296,7 +1296,7 @@ def write_ncf_spinup(results, pgen, ncf_spinup, steps=None):
                 ['canopy_snow_water_equivalent', 'snow water equivalent [mm]'],
                 ['bucket_water_storage_top', 'bucket water storage (top) [mm d-1]'],
                 ['bucket_water_storage_root', 'bucket water storage (root) [mm d-1]'],
-                ['soil_ground_water_level', 'ground water level [m]']
+                ['deep_ground_water_level', 'ground water level [m]']
                 ]
             }
     # TOP run
