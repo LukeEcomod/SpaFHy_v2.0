@@ -619,7 +619,9 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root
     using cell-wise (spatially varying) interpolation functions.
 
     When spatial_pspd['deep_z'] is True, soil depth varies per grid cell and
-    gwl_Wsto_vectorized is used to build per-cell lookup functions. Otherwise
+    the positive raster depth sets the impermeable bottom for both the lookup
+    functions and the solver. The deepest configured layer supplies properties
+    if the raster extends beyond the profile. Otherwise
     falls back to soiltype-wise gwl_Wsto (same as preprocess_dsdata).
 
     Args:
@@ -701,11 +703,16 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root
             nlyrs = len(value['deep_z'])
             max_nlyrs = max(max_nlyrs, nlyrs)
         # flattening
-        deep_id_f = data['deep_id'].flatten()
-        deep_z = data['deep_z']
-        deep_z[deep_z < 5] = 5. # NOTE MINIMUM IS 5M DEPTH!
-        #deep_z[deep_z > 8] = 8. # NOTE MAXIMUM IS 8M DEPTH!
-        deep_z_f = deep_z.flatten()
+        deep_id_f = data['deep_id'].ravel()
+        deep_z_f = data['deep_z'].ravel()
+        active = np.isfinite(deep_id_f)
+        if not np.any(active):
+            raise ValueError("No active soil cells for raster-based soil depths")
+        invalid_depth = active & (~np.isfinite(deep_z_f) | (deep_z_f <= 0))
+        if np.any(invalid_depth):
+            raise ValueError(f"Raster soil depth must be finite and positive in active cells "
+                             f"({np.count_nonzero(invalid_depth)} invalid cells)")
+        data['ground_water_level'] = np.maximum(data['ground_water_level'], -data['deep_z'])
         # creating the arrays
         deep_zs = np.full((len(deep_id_f), max_nlyrs), np.nan)
         deep_ksats = np.full((len(deep_id_f), max_nlyrs), np.nan)
@@ -728,16 +735,16 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root
         temp_to_rootmoist = np.empty(len(deep_id_f), dtype=object)
 
         # making parametes into 2D arrays (total length and layered information)
-        for key, value in deepp.items():
+        for value in deepp.values():
             mask = deep_id_f == value['deep_id']
             if np.any(mask):  # Only proceed if at least one match
                 nlyrs = len(value['deep_z'])
-                deep_zs[mask, :nlyrs] = value['deep_z']
-                a = np.abs(deep_z_f[mask])*-1
-                b = deep_zs[mask, nlyrs - 1]
-                # Replace last layer. Cannot be smaller than smallest assigned 'z' in parameters
-                deep_zs[mask, nlyrs - 1] = np.minimum(np.abs(deep_z_f[mask])*-1, deep_zs[mask, nlyrs - 1])
-                # Cannot be smaller than -30.
+                bottom = -deep_z_f[mask, None]
+                bounds = np.asarray(value['deep_z'])
+                tops = np.r_[0.0, bounds[:-1]]
+                clipped = np.maximum(bounds, bottom)
+                clipped[:, -1] = bottom[:, 0]
+                deep_zs[mask, :nlyrs] = np.where(tops > bottom, clipped, np.nan)
                 deep_ksats[mask, :nlyrs] = value['deep_ksat']
                 deep_pFs[mask] = value['pF']
 
@@ -750,6 +757,12 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root
                     value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()},
                     root=True, root_min_gwl=min(root_min_gwl, -np.nanmax(deep_z_f[soil_mask])))
                 temp_to_rootmoist[soil_mask] = ifs_r['to_rootmoist']
+                root_layers = len(value['deep_z'][:2])
+                shallow = soil_mask & (deep_z_f < -value['deep_z'][root_layers - 1])
+                if np.any(shallow):
+                    temp_to_rootmoist[shallow] = gwl_Wsto_vectorized(
+                        deep_zs[shallow, :root_layers], deep_pFs[shallow],
+                        root=True, root_min_gwl=root_min_gwl)['to_rootmoist']
         
         temp_to_gwl[mask] = ifs_v['to_gwl']
         temp_to_wsto[mask] = ifs_v['to_wsto']
@@ -761,7 +774,6 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root
         data['gwl_to_C'] = temp_to_C.reshape(gridshape.shape)
         data['gwl_to_Tr'] = temp_to_Tr.reshape(gridshape.shape)
         data['gwl_to_rootmoist'] = temp_to_rootmoist.reshape(gridshape.shape)
-        data['deep_z'] = deep_z_f.reshape(data['deep_z'].shape)
 
     data['lakes'] = np.where(data['lakes'] < -eps, pspd['lake_depth'], 0)
 

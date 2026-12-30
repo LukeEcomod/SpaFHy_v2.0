@@ -1386,7 +1386,7 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_
             'to_Tr'    list of callables: gwl → transmissivity [m2 d-1] per cell
     """
     # Ensure z is a NumPy array
-    z = np.array(z, dtype=np.float32)
+    z = np.asarray(z, dtype=np.float32 if grid_step == 'var' else float)
     pF = np.array(pF)
 
     if z.ndim == 1:
@@ -1398,22 +1398,19 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_
 
     dz = np.abs(z)
     dz = np.hstack((dz[:, :1], np.diff(dz, axis=1)))
+    z_min = np.nanmin(z, axis=1)
     
     if isinstance(grid_step, float):
-        z_min = np.min(z, axis=1)
-        max_len = int(np.abs(np.nanmin(z_min)) / np.abs(grid_step)) + 1
-        z_fine = np.tile(np.arange(0., grid_step * max_len, grid_step), (z.shape[0], 1)) + grid_step
-        z_fine = z_fine.astype(np.float32)
-        z_fine[z_fine < z_min[:, None]] = np.nan
-        dz_fine = z_fine*0.0 - grid_step
-        z_mid_fine = dz_fine / 2 - np.cumsum(dz_fine, axis=1)
-        ix = np.full((z_fine.shape), np.nan)
-        # Expand z along the second axis to match z_fine's shape (broadcasting)
-        z_expanded = np.expand_dims(z, axis=1)  # Shape: (rows, 1, cols)
-        z_fine_expanded = np.expand_dims(z_fine, axis=2)  # Shape: (rows, fine_steps, 1)    
+        # Include exact layer boundaries so the last partial interval is not lost.
+        regular = np.arange(grid_step, np.min(z_min), grid_step)
+        regular = np.where(regular > z_min[:, None], regular, np.nan)
+        lower = -np.sort(-np.concatenate((regular, z), axis=1), axis=1)
+        upper = np.concatenate((np.zeros((len(z), 1)), lower[:, :-1]), axis=1)
+        dz_fine = upper - lower
+        z_mid_fine = (upper + lower) / 2
+        layer_depths = z_mid_fine
 
     elif grid_step == 'var':
-        z_min = np.min(z, axis=1).astype(np.float32)
         z_min_min = np.nanmin(z_min)
         limits = [-1, -5, z_min_min]
         steps = [-0.01, -0.05, -0.3]
@@ -1431,13 +1428,14 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_
         first_dz = np.abs(z_fine[:, [0]]) if root else z_fine[:, [0]]
         dz_fine = np.hstack([first_dz, dz_fine])
         z_mid_fine = dz_fine / 2 - np.cumsum(dz_fine, axis=1)
-        ix = np.full((z_fine.shape), np.nan)
-        # Expand z along the second axis to match z_fine's shape (broadcasting)
-        z_expanded = np.expand_dims(z, axis=1)  # Shape: (rows, 1, cols)
-        z_fine_expanded = np.expand_dims(z_fine, axis=2)  # Shape: (rows, fine_steps, 1)
+        layer_depths = z_fine
 
     # Compute mask using broadcasting (row-wise comparison)
-    mask = (z_fine_expanded < z_expanded) & ~np.isclose(z_fine_expanded, z_expanded, atol=1e-9)
+    layer_depths = layer_depths[:, :, None]
+    bounds = z[:, None, :]
+    mask = layer_depths < bounds
+    if grid_step == 'var':
+        mask &= ~np.isclose(layer_depths, bounds, atol=1e-9)
 
     # Sum along the depth dimension to count how many times z_fine falls below z
     ix = np.sum(mask, axis=2).astype(np.float64)  # Convert to float to retain NaN compatibility
@@ -1490,7 +1488,16 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_
     WstoToGwl = [interp1d(wsto_row, gwl, kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
     GwlToWsto = [interp1d(gwl, wsto_row, kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
     GwlToC = [interp1d(gwl, np.gradient(wsto_row) / np.gradient(gwl), kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
-    GwlToTr = [interp1d(gwl, tr_row, kind='linear', fill_value='extrapolate') for tr_row in Tr1]
+    GwlToTr = []
+    for bottom, tr_row in zip(z_min, Tr1):
+        # An off-grid bottom is the exact start of saturated thickness.
+        idx = np.searchsorted(gwl[::-1], bottom)
+        if idx == len(gwl) or gwl[::-1][idx] != bottom:
+            tr_gwl = np.insert(gwl[::-1], idx, bottom)
+            tr_values = np.insert(tr_row[::-1], idx, tr_row[-1])
+        else:
+            tr_gwl, tr_values = gwl, tr_row
+        GwlToTr.append(interp1d(tr_gwl, tr_values, kind='linear', fill_value='extrapolate'))
     
     #plt.figure(1)
     #plt.plot(np.array(gwl), np.array(np.gradient(Wsto_deep[0])/np.gradient(gwl)), linestyle='--')
