@@ -94,7 +94,7 @@ class SoilGrid_2Dflow(object):
             # stream geometry needed for Cauchy flux (currently np.nan for non-streams)
             self.ditch_l = spara['stream_length']  # total stream length
             self.ditch_d = spara['stream_distance']  # average distance to stream
-            self.ditch_d = np.where(self.ditch_d > 0.0, self.ditch_d, 1.0)  # avoid division by zero in S_dd
+            self.ditch_d = np.where(self.ditch_d == 0.0, 1.0, self.ditch_d)  # avoid division by zero in S_dd
 
         # interpolated functions for soil column groundwater depth vs. water storage, transmissivity etc.
         self.wsto_to_gwl = spara['wtso_to_gwl']
