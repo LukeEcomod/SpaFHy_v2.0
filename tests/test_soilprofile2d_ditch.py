@@ -23,7 +23,8 @@ def rootmoist(gwl):
     return 0.3 + 0.001 * np.asarray(gwl)
 
 
-def make_model(gwl, elevation, streams, lakes=None, cellwise=False, deep_id=None):
+def make_model(gwl, elevation, streams, lakes=None, cellwise=False, deep_id=None,
+               ditch_boundary='Cauchy'):
     shape = gwl.shape
     soiltype = np.full(shape, 'soil', dtype=object)
     if deep_id is not None:
@@ -49,10 +50,30 @@ def make_model(gwl, elevation, streams, lakes=None, cellwise=False, deep_id=None
         'gwl_to_Tr': lookup(transmissivity),
         'gwl_to_C': lookup(capacity),
         'gwl_to_rootmoist': lookup(rootmoist),
-        'ditch_boundary': 'Cauchy',
+        'ditch_boundary': ditch_boundary,
         'stream_length': np.full(shape, 160.0),
         'stream_distance': np.full(shape, 5.0),
     })
+
+
+class DirichletLateralFlowTest(unittest.TestCase):
+    def test_fractional_step_reports_net_inflow_as_daily_rate(self):
+        gwl = np.full((3, 3), -1.0)
+        gwl[1, 1] = -0.5
+        zeros = np.zeros_like(gwl)
+        model = make_model(gwl, zeros, zeros, ditch_boundary='Dirichlet')
+        dt = 0.25
+        initial_storage = model.Wsto_deep.copy()
+
+        converged, results = model._solve_step(dt, zeros, zeros, 1e-10, 50)
+
+        self.assertTrue(converged)
+        lateral_netflow = results['lateral_netflow']
+        self.assertLess(lateral_netflow[1, 1], 0.0)
+        self.assertGreater(lateral_netflow[1, 0], 0.0)
+        # In this closed domain lateral exchange alone changes storage.
+        expected = (model.Wsto_deep - initial_storage) * 1e3 / dt
+        np.testing.assert_allclose(lateral_netflow, expected, atol=1e-7)
 
 
 class CauchyDitchTransmissivityTest(unittest.TestCase):

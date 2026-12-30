@@ -535,7 +535,7 @@ class SoilGrid_2Dflow(object):
                     five iterations within the iteration budget.
                 results (dict) with keys:
                     'ground_water_level'  [m]:      updated groundwater level below surface
-                    'lateral_netflow'     [mm d-1]: net lateral flow (positive = outflow)
+                    'lateral_netflow'     [mm d-1]: net lateral flow (positive = inflow)
                     'netflow_to_ditch'    [mm d-1]: net flow into streams/ditches;
                         includes lake flow when ditch_boundary is Dirichlet
                     'netflow_to_lake'     [mm d-1]: net flow into lakes in Cauchy mode
@@ -1062,7 +1062,7 @@ class SoilGrid_2Dflow(object):
 
             results = {
                     'ground_water_level': h_out,  # [m]
-                    'lateral_netflow': -lateral_flow * 1e3 / dt,  # [mm d-1]
+                    'lateral_netflow': -lateral_flow * 1e3,  # [mm d-1]
                     'netflow_to_ditch': netflow_to_ditch * 1e3 / dt,  # [mm d-1]
                     # Dirichlet merges lakes into ditch_h (see __init__), so lake flow is
                     'netflow_to_lake': np.zeros_like(netflow_to_ditch) * self.cmask,  # [mm d-1]
