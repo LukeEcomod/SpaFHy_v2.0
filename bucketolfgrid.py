@@ -82,8 +82,8 @@ class BucketOLFGrid(object):
 
                 Overland flow routing (required when used as BucketOLFGrid):
                     'flowacc'  [m2]: flow accumulation raster
-                    'fdir'     [-]:  D8 flow direction (ArcGIS encoding: N=64,
-                                     NE=128, E=1, SE=2, S=4, SW=8, W=16, NW=32)
+                    'fdir'     [-]:  D8 flow direction in Whitebox's default encoding
+                                     (not esri_pntr)
                     'streams'  [-]:  stream network raster (0 = no stream)
                     'lakes'    [-]:  lake raster (0 = no lake)
 
@@ -115,14 +115,14 @@ class BucketOLFGrid(object):
         self.sorted_indices = flat_valid[np.argsort(flowacc.ravel()[flat_valid])]
 
         self.direction_offsets = {
-            64:  (-1,  0),   # North
-            128: (-1,  1),   # Northeast
-            1:   ( 0,  1),   # East
-            2:   ( 1,  1),   # Southeast
-            4:   ( 1,  0),   # South
-            8:   ( 1, -1),   # Southwest
-            16:  ( 0, -1),   # West
-            32:  (-1, -1),   # Northwest
+            128: (-1,  0),   # North
+            1:   (-1,  1),   # Northeast
+            2:   ( 0,  1),   # East
+            4:   ( 1,  1),   # Southeast
+            8:   ( 1,  0),   # South
+            16:  ( 1, -1),   # Southwest
+            32:  ( 0, -1),   # West
+            64:  (-1, -1),   # Northwest
         }
 
         # --- bucket model setup ---
