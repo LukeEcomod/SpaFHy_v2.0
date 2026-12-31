@@ -8,12 +8,18 @@
 
 ### Local setup and examples
 
-Activate your conda environment with the model dependencies installed. From
-the repository root, make the checkout importable in that environment:
+From the repository root, create the Conda environment and make the checkout
+importable:
 
 ```bash
-python -m pip install --no-deps -e .
+conda env create -f environment.yml
+conda activate spafhy
+python -m pip install --no-deps --no-build-isolation -e .
 ```
+
+If you already have a compatible environment, activate it and run only the
+editable install command. Conda supplies the runtime and build dependencies;
+pip registers the local checkout.
 
 Use the same environment for the notebook kernel. In a root-level `.env`,
 set `SPAFHY_FOLDER` to the absolute path of the repository root (not the

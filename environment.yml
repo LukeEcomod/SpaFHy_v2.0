@@ -1,0 +1,20 @@
+name: spafhy
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.11
+  - numpy
+  - scipy
+  - pandas
+  - matplotlib
+  - netcdf4
+  - xarray
+  - python-dotenv
+  - rasterio
+  - pillow
+  - scikit-learn
+  - ipykernel
+  - pip
+  - setuptools>=64
+  - wheel
