@@ -528,7 +528,7 @@ def preprocess_budata(pbu, spatial_pbu, orgp, rootp, gisdata, spatial=True):
     return data
 
 
-def preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, spatial=True):
+def preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, spatial=True, root_min_gwl=-150.1):
     """
     Builds the input parameter dictionary for SoilGrid_2Dflow initialization
     using soiltype-wise (uniform per soil class) interpolation functions.
@@ -543,6 +543,7 @@ def preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, spatial=True):
         gisdata     (dict): GIS raster arrays including 'deep_id', 'elevation',
                             'streams', 'lakes', 'dxy'.
         spatial     (bool): If True, fills spatial arrays from gisdata.
+        root_min_gwl (float): Deepest groundwater reference needed for root moisture [m].
 
     Returns:
         data (dict): Fully populated parameter arrays ready for
@@ -593,7 +594,8 @@ def preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, spatial=True):
         # interpolation function between wsto and gwl
         value.update(gwl_Wsto(value['deep_z'], value['pF'], value['deep_ksat']))
         # interpolation function between root_wsto and gwl
-        value.update(gwl_Wsto(value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()}, root=True))
+        value.update(gwl_Wsto(value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()},
+                              root=True, root_min_gwl=min(root_min_gwl, value['deep_z'][-1])))
 
     # stream depth corresponding to assigned parameter
     #data['streams'] = np.where((data['streams'] < -eps) | (data['lakes'] < -eps), pspd['stream_depth'], 0)
@@ -611,13 +613,15 @@ def preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, spatial=True):
     return data
 
 
-def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True):
+def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True, root_min_gwl=-150.1):
     """
     Builds the input parameter dictionary for SoilGrid_2Dflow initialization
     using cell-wise (spatially varying) interpolation functions.
 
     When spatial_pspd['deep_z'] is True, soil depth varies per grid cell and
-    gwl_Wsto_vectorized is used to build per-cell lookup functions. Otherwise
+    the positive raster depth sets the impermeable bottom for both the lookup
+    functions and the solver. The deepest configured layer supplies properties
+    if the raster extends beyond the profile. Otherwise
     falls back to soiltype-wise gwl_Wsto (same as preprocess_dsdata).
 
     Args:
@@ -627,6 +631,7 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True):
         gisdata      (dict): GIS raster arrays including 'deep_id', 'deep_z',
                              'elevation', 'streams', 'lakes', 'dxy'.
         spatial      (bool): If True, fills spatial arrays from gisdata.
+        root_min_gwl (float): Deepest groundwater reference needed for root moisture [m].
 
     Returns:
         data (dict): Fully populated parameter arrays ready for
@@ -681,7 +686,8 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True):
             # interpolation function between wsto and gwl
             value.update(gwl_Wsto(value['deep_z'], value['pF'], -0.01, value['deep_ksat']))
             # interpolation function between root_wsto and gwl
-            value.update(gwl_Wsto(value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()}, root=True))
+            value.update(gwl_Wsto(value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()},
+                                  root=True, root_min_gwl=min(root_min_gwl, value['deep_z'][-1])))
         
         active = [st for st in deepp.keys() if 'to_gwl' in deepp[st]]  # soil types present in this catchment
         data['wtso_to_gwl']    = {st: deepp[st]['to_gwl']       for st in active}
@@ -697,11 +703,16 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True):
             nlyrs = len(value['deep_z'])
             max_nlyrs = max(max_nlyrs, nlyrs)
         # flattening
-        deep_id_f = data['deep_id'].flatten()
-        deep_z = data['deep_z']
-        deep_z[deep_z < 5] = 5. # NOTE MINIMUM IS 5M DEPTH!
-        #deep_z[deep_z > 8] = 8. # NOTE MAXIMUM IS 8M DEPTH!
-        deep_z_f = deep_z.flatten()
+        deep_id_f = data['deep_id'].ravel()
+        deep_z_f = data['deep_z'].ravel()
+        active = np.isfinite(deep_id_f)
+        if not np.any(active):
+            raise ValueError("No active soil cells for raster-based soil depths")
+        invalid_depth = active & (~np.isfinite(deep_z_f) | (deep_z_f <= 0))
+        if np.any(invalid_depth):
+            raise ValueError(f"Raster soil depth must be finite and positive in active cells "
+                             f"({np.count_nonzero(invalid_depth)} invalid cells)")
+        data['ground_water_level'] = np.maximum(data['ground_water_level'], -data['deep_z'])
         # creating the arrays
         deep_zs = np.full((len(deep_id_f), max_nlyrs), np.nan)
         deep_ksats = np.full((len(deep_id_f), max_nlyrs), np.nan)
@@ -724,35 +735,45 @@ def preprocess_dsdata_vec(pspd, spatial_pspd, deepp, gisdata, spatial=True):
         temp_to_rootmoist = np.empty(len(deep_id_f), dtype=object)
 
         # making parametes into 2D arrays (total length and layered information)
-        for key, value in deepp.items():
+        for value in deepp.values():
             mask = deep_id_f == value['deep_id']
             if np.any(mask):  # Only proceed if at least one match
                 nlyrs = len(value['deep_z'])
-                deep_zs[mask, :nlyrs] = value['deep_z']
-                a = np.abs(deep_z_f[mask])*-1
-                b = deep_zs[mask, nlyrs - 1]
-                # Replace last layer. Cannot be smaller than smallest assigned 'z' in parameters
-                deep_zs[mask, nlyrs - 1] = np.minimum(np.abs(deep_z_f[mask])*-1, deep_zs[mask, nlyrs - 1])
-                # Cannot be smaller than -30.
+                bottom = -deep_z_f[mask, None]
+                bounds = np.asarray(value['deep_z'])
+                tops = np.r_[0.0, bounds[:-1]]
+                clipped = np.maximum(bounds, bottom)
+                clipped[:, -1] = bottom[:, 0]
+                deep_zs[mask, :nlyrs] = np.where(tops > bottom, clipped, np.nan)
                 deep_ksats[mask, :nlyrs] = value['deep_ksat']
                 deep_pFs[mask] = value['pF']
 
         mask = np.isfinite(deep_zs[:,0])
         ifs_v = gwl_Wsto_vectorized(deep_zs[mask], deep_pFs[mask], -0.2, deep_ksats[mask])
-        ifs_r = gwl_Wsto_vectorized(value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()}, root=True)
+        for value in deepp.values():
+            soil_mask = mask & (deep_id_f == value['deep_id'])
+            if np.any(soil_mask):
+                ifs_r = gwl_Wsto_vectorized(
+                    value['deep_z'][:2], {key: value['pF'][key][:2] for key in value['pF'].keys()},
+                    root=True, root_min_gwl=min(root_min_gwl, -np.nanmax(deep_z_f[soil_mask])))
+                temp_to_rootmoist[soil_mask] = ifs_r['to_rootmoist']
+                root_layers = len(value['deep_z'][:2])
+                shallow = soil_mask & (deep_z_f < -value['deep_z'][root_layers - 1])
+                if np.any(shallow):
+                    temp_to_rootmoist[shallow] = gwl_Wsto_vectorized(
+                        deep_zs[shallow, :root_layers], deep_pFs[shallow],
+                        root=True, root_min_gwl=root_min_gwl)['to_rootmoist']
         
         temp_to_gwl[mask] = ifs_v['to_gwl']
         temp_to_wsto[mask] = ifs_v['to_wsto']
         temp_to_C[mask] = ifs_v['to_C']
         temp_to_Tr[mask] = ifs_v['to_Tr']
-        temp_to_rootmoist[mask] = ifs_r['to_rootmoist']
 
         data['wtso_to_gwl'] = temp_to_gwl.reshape(gridshape.shape)
         data['gwl_to_wsto'] = temp_to_wsto.reshape(gridshape.shape)
         data['gwl_to_C'] = temp_to_C.reshape(gridshape.shape)
         data['gwl_to_Tr'] = temp_to_Tr.reshape(gridshape.shape)
         data['gwl_to_rootmoist'] = temp_to_rootmoist.reshape(gridshape.shape)
-        data['deep_z'] = deep_z_f.reshape(data['deep_z'].shape)
 
     data['lakes'] = np.where(data['lakes'] < -eps, pspd['lake_depth'], 0)
 
@@ -1194,7 +1215,7 @@ def initialize_netcdf_spinup(pgen, cmask, filepath, filename, description, gisin
                 ['canopy_snow_water_equivalent', 'snow water equivalent [mm]'],
                 ['bucket_water_storage_top', 'bucket water storage (top) [mm d-1]'],
                 ['bucket_water_storage_root', 'bucket water storage (root) [mm d-1]'],
-                ['soil_ground_water_level', 'ground water level [m]']
+                ['deep_ground_water_level', 'ground water level [m]']
                 ]
             }
     # TOP run
@@ -1287,7 +1308,7 @@ def write_ncf_spinup(results, pgen, ncf_spinup, steps=None):
                 ['canopy_snow_water_equivalent', 'snow water equivalent [mm]'],
                 ['bucket_water_storage_top', 'bucket water storage (top) [mm d-1]'],
                 ['bucket_water_storage_root', 'bucket water storage (root) [mm d-1]'],
-                ['soil_ground_water_level', 'ground water level [m]']
+                ['deep_ground_water_level', 'ground water level [m]']
                 ]
             }
     # TOP run
@@ -1726,6 +1747,8 @@ def stitch_result_nc_files(root_directory, output_file, plot=False, start_date=N
     # Step 1: Find global latitudes, longitudes, time, and variables
     print('checking global lats and lons')
     latitudes, longitudes, time, variables = find_global_lats_lons(root_directory)
+    if len(time) == 0:
+        raise ValueError(f'No time steps found in the selected date range: {start_date} to {end_date}')
     print('found global lats and lons')
 
     # Step 2: Create the new NetCDF file
@@ -1804,7 +1827,7 @@ def stitch_result_nc_files(root_directory, output_file, plot=False, start_date=N
                             # Fill values in new_ds with values from aligned_result_ds where not NaN
                             new_ds[var] = xr.where(np.isnan(new_ds[var]), masked_result_ds, new_ds[var])
                         except Exception as e:
-                            print(f"Error processing variable '{var}' in file '{result_path}': {e}")
+                            raise RuntimeError(f"Error processing variable '{var}' in file '{result_path}'") from e
                         if (var == 'bucket_moisture_root') & (plot == True):
                             masked_result_ds[-1].plot(vmin=0, vmax=1)
                 print('exited the fill loop')

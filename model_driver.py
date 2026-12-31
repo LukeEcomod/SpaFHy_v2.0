@@ -6,6 +6,7 @@ Created on Mon Jan 21 13:52:46 2019
 """
 
 import time
+from datetime import datetime
 import numpy as np
 import pandas as pd
 from spafhy import SpaFHy
@@ -17,8 +18,25 @@ import pprint
 import os
 import sys
 from multiprocessing import Pool, cpu_count
-
+import warnings
+warnings.filterwarnings("ignore")
 eps = np.finfo(float).eps
+
+
+def _resolve_worker_count(n_catchments):
+    requested_workers = os.environ.get('SPAFHY_N_WORKERS')
+    if requested_workers is None:
+        requested_workers = os.environ.get('SLURM_CPUS_PER_TASK')
+
+    if requested_workers is None:
+        worker_count = cpu_count()
+    else:
+        try:
+            worker_count = int(requested_workers)
+        except ValueError:
+            worker_count = cpu_count()
+
+    return max(1, min(worker_count, n_catchments))
 
 def worker(catch, catchment, create_ncf, create_spinup, output, folder):
     print(f'*** Catchment no.: {catch} ***')
@@ -26,21 +44,22 @@ def worker(catch, catchment, create_ncf, create_spinup, output, folder):
     return outputfile
 
 def parallel_driver(catchment, catchment_no, create_ncf=False, create_spinup=False, output=True, folder=''):
-    # Create a Pool with the desired number of processes
-    if not isinstance(catchment_no, np.ndarray):
-        catchment_no = np.array([catchment_no])
-    size_setpool = min(cpu_count(), len(catchment_no))
+    catchment_no = np.atleast_1d(catchment_no)
+    size_setpool = _resolve_worker_count(len(catchment_no))
 
-    with Pool(processes=size_setpool) as pool:
-        # Prepare arguments for each catchment
-        args = [(catch, catchment, create_ncf, create_spinup, output, folder) for catch in catchment_no]
-        outputfile = pool.starmap(worker, args)
+    if size_setpool == 1:
+        outputfile = [worker(catch, catchment, create_ncf, create_spinup, output, folder) for catch in catchment_no]
+    else:
+        with Pool(processes=size_setpool) as pool:
+            # Prepare arguments for each catchment
+            args = [(catch, catchment, create_ncf, create_spinup, output, folder) for catch in catchment_no]
+            outputfile = pool.starmap(worker, args)
 
     print('**** FINISHED ALL RUNS ****')
 
     return outputfile
 
-def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, output=True, folder=''):
+def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, output=True, folder='', psoil=None, save_outputs=True):
     """
     Model driver: sets up model, runs it and saves results to file (create_ncf==True)
     or return dictionary of results.
@@ -50,17 +69,22 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
     running_time = time.time()
     parameters_module = importlib.import_module(f'parameters_{catchment}')
     parameters = parameters_module.parameters
-    pgen, _, _, _ = parameters(folder)
+    if psoil is None:
+        pgen, _, _, _ = parameters(folder)
+    else:
+        pgen, _, _, _ = parameters(folder, soil_params=psoil)
     pgen['mask'] = catchment_no
 
     # load and process parameters
-    pgen, pcpy, pbu, pds, cmask, ptop, gisinfo = preprocess_parameters(pgen, catchment, folder)
+    pgen, pcpy, pbu, pds, cmask, ptop, gisinfo = preprocess_parameters(pgen, catchment, folder, psoil=psoil)
 
-    # new directory for results files
-    results_folder = create_simulation_folder(pgen)
-    pgen['results_folder'] = results_folder
-    results_file = os.path.join(results_folder, pgen['ncf_file'])
-    pgen['ncf_file'] = results_file
+    # new directory for results files, unless this run is meant to stay in memory
+    outputfile = None
+    if save_outputs:
+        results_folder = create_simulation_folder(pgen)
+        pgen['results_folder'] = results_folder
+        results_file = os.path.join(results_folder, pgen['ncf_file'])
+        pgen['ncf_file'] = results_file
 
     # load and process forcing data
     forcing = preprocess_forcing(pgen)
@@ -70,7 +94,7 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
 
     # results dictionary to accumulate simulation results
     # FOR ONE YEAR AT A TIME
-    if create_ncf:
+    if create_ncf and save_outputs:
         save_interval = min(pgen['save_interval'], Nsteps - Nspin)
         results = _create_results(pgen, cmask, save_interval)
     else:
@@ -88,7 +112,17 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
     elif pgen['simtype'] == 'TOP':
         results = _append_results('parameters', ptop, results)
 
-    if create_ncf:
+    if save_outputs:
+        # this here so that we save params
+        dir_path = pgen['results_folder']
+        # Loop through each dictionary and save it
+        dicts = {'pgen': pgen, 'pcpy': pcpy, 'pbu': pbu, 'pds': pds, 'ptop': ptop}
+        for dict_name, dict_data in dicts.items():
+            file_path = os.path.join(dir_path, f'{dict_name}.txt')
+            with open(file_path, 'w') as file:
+                pprint.pprint(dict_data, stream=file, indent=4, width=100)
+
+    if create_ncf and save_outputs:
         ncf, outputfile = initialize_netcdf(
                 pgen=pgen,
                 cmask=cmask,
@@ -129,25 +163,6 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
     interval = 0
     Nsaved = Nspin - 1
 
-    # flatten arrays
-    flatten = False
-    if flatten == True:
-        rows = pcpy['state']['LAI_conif'].shape[0]
-        cols = pcpy['state']['LAI_conif'].shape[1]
-        pcpy = flatten_2d_arrays(pcpy)
-        pbu = flatten_2d_arrays(pbu)
-        pds = flatten_2d_arrays(pds)
-        ptop = flatten_2d_arrays(ptop)
-
-    # this here so that we save params
-    dir_path = pgen['results_folder']
-    # Loop through each dictionary and save it
-    dicts = {'pgen': pgen, 'pcpy': pcpy, 'pbu': pbu, 'pds': pds, 'ptop': ptop}
-    for dict_name, dict_data in dicts.items():
-        file_path = os.path.join(dir_path, f'{dict_name}.txt')
-        with open(file_path, 'w') as file:
-            pprint.pprint(dict_data, stream=file, indent=4, width=100)
-    
     # initialize SpaFHy
     spa = SpaFHy(pgen, pcpy, pbu, pds, ptop)
 
@@ -160,11 +175,6 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
         elif pgen['simtype'] == '1D':
             canopy_results, bucket_results = spa.run_timestep(forcing.isel(date=k))
 
-        # here reshape the results arrays if flattened
-        if flatten == True:
-            canopy_results = reshape_1d_to_2d(canopy_results, rows=rows, cols=cols)
-            bucket_results = reshape_1d_to_2d(bucket_results, rows=rows, cols=cols)
-
         if (k >= Nspin):  # save results after spinup done
             if pgen['simtype'] == '2D':
                 results = _append_results('deep', deep_results, results, k - Nsaved - 1)
@@ -173,7 +183,7 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
             results = _append_results('canopy', canopy_results, results, k - Nsaved - 1)
             results = _append_results('bucket', bucket_results, results, k - Nsaved - 1)
 
-            if k in Nsaveresults and create_ncf:
+            if k in Nsaveresults and create_ncf and save_outputs:
                 interval += 1
                 print('*** Writing results to netCDF4-file, subset %.0f/%.0f ***' % (interval, len(Nsaveresults)+1))
                 # save forcing to results
@@ -181,11 +191,11 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
                         date=slice(Nsaved + 1, k + 1))], results)
                 write_ncf(results=results, ncf=ncf, steps=[Nsaved + 1 - Nspin, k + 1 - Nspin])
                 Nsaved = k
-    if (create_spinup) and (k == Nsteps - 1):
+    if (create_spinup) and (k == Nsteps - 1) and save_outputs:
         write_ncf_spinup(results=results, pgen=pgen, ncf_spinup=ncf_spinup)
         print('*** Writing spinup to netCDF4-file')
 
-    if create_ncf:
+    if create_ncf and save_outputs:
         interval += 1
         print('*** Writing results to netCDF4-file, subset %.0f/%.0f ***' % (interval, len(Nsaveresults)+1))
         # save forcing to results
@@ -202,7 +212,7 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
         if output:
             return results, spa, pcpy, pbu, ptop, cmask
 
-def preprocess_parameters(pgen, catchment, folder=''):
+def preprocess_parameters(pgen, catchment, folder='', psoil=None):
     """
     Reading gisdata if applicable and preprocesses parameters
     """
@@ -214,8 +224,13 @@ def preprocess_parameters(pgen, catchment, folder=''):
 
     parameters_module = importlib.import_module(f'parameters_{catchment}')
 
-    # Initialize parameters based on the catchment
+    # Initialize parameters based on the catchment (calls parameters() without soil_params,
+    # which resets module-level org/root/deep_properties to defaults)
     initialize_parameters(catchment, folder)
+
+    # Re-apply soil overrides so the correct psoil functions are captured below
+    if psoil is not None:
+        parameters_module._configure_soil_overrides(psoil)
 
     root_properties = parameters_module.root_properties
     org_properties = parameters_module.org_properties
@@ -367,8 +382,26 @@ def preprocess_parameters(pgen, catchment, folder=''):
         ptop = preprocess_topdata(ptop, spatial_ptop, gisdata, spatial=True)
 
     if pgen['simtype'] == '2D':
-        dsdata = preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, pgen['spatial_soil'])
+        # reference groundwater levels for SoilGrid_2Dflow's Koivusalo et al. (2008) Rew,
+        # used only when pgen['explicit_rootzone'] = False (defaults match SpaFHy_Peat)
+        rew_gwl_fc0 = pgen.get('rew_gwl_fc0', -0.8)
+        rew_gwl_fc1 = pgen.get('rew_gwl_fc1', -1.3)
+        rew_gwl_wp = pgen.get('rew_gwl_wp', -150.1)
+        dsdata = preprocess_dsdata(pspd, spatial_pspd, deepp, gisdata, pgen['spatial_soil'],
+                                  root_min_gwl=min(rew_gwl_fc0, rew_gwl_fc1, rew_gwl_wp))
         dsdata['ditch_boundary'] = pgen.get('ditch_boundary', 'Dirichlet')
+        dsdata['rew_gwl_fc0'] = rew_gwl_fc0
+        dsdata['rew_gwl_fc1'] = rew_gwl_fc1
+        dsdata['rew_gwl_wp'] = rew_gwl_wp
+        # interface transmissivity averaging: 'harmonic' (default) or 'geometric'
+        dsdata['transmissivity_mean'] = pgen.get('transmissivity_mean', 'harmonic')
+        # adaptive sub-stepping / Picard iteration tuning (defaults match soilprofile2D.py,
+        # exposed here so they can be tuned per-catchment/resolution without code edits)
+        dsdata['max_substep_halvings'] = pgen.get('max_substep_halvings', 6)
+        dsdata['min_substep_dt'] = pgen.get('min_substep_dt', 0.01171875)
+        dsdata['early_exit_iter'] = pgen.get('early_exit_iter', 10)
+        dsdata['maxiter'] = pgen.get('maxiter', 50)
+        dsdata['picard_relax'] = pgen.get('picard_relax', 1.0)
     else:
         dsdata = pspd.copy() # dummy
         
@@ -494,33 +527,6 @@ def _append_results(group, step_results, results, step=None):
                 results[key][step] = res
     return results
 
-
-def flatten_2d_arrays(d):
-    new_dict = {}
-    for key, value in d.items():
-        # If the value is a dictionary, recursively apply the function and add to the new dictionary
-        if isinstance(value, dict):
-            new_dict[key] = flatten_2d_arrays(value)
-        # If the value is a 2D array, flatten it and add to the new dictionary
-        elif isinstance(value, np.ndarray) and value.ndim == 2:
-            new_dict[key] = value.flatten()
-        # Otherwise, just add the value as it is
-        else:
-            new_dict[key] = value
-    return new_dict
-
-
-def reshape_1d_to_2d(results_dict, rows, cols):
-    reshaped_dict = {}
-    
-    for key, value in results_dict.items():
-        if isinstance(value, (list, np.ndarray)) and len(value) == rows * cols:
-            reshaped_dict[key] = np.array(value).reshape(rows, cols)
-        else:
-            reshaped_dict[key] = value  # Leave floats or other values unchanged
-    
-    return reshaped_dict
-
 def create_simulation_folder(pgen):
     # Get the results folder path
     results_folder = pgen['results_folder']
@@ -531,8 +537,8 @@ def create_simulation_folder(pgen):
     mask = pgen.get('mask', 'default_mask')
     
     # Get the current timestamp
-    timestamp = time.strftime('%Y%m%d%H%M')
-    
+    timestamp = datetime.now().strftime('%Y%m%d%H%M%S%f')
+
     # Create the subfolder name
     simulation_folder = f"{description}_{mask}_{simtype}_{timestamp}"
     
@@ -545,7 +551,6 @@ def create_simulation_folder(pgen):
     return simulation_folder_path
 
 def clip_2d_to_mask(arr, mask):
-    # Find rows and columns where there is at least one non-nan value
     # Find rows and columns where there is at least one non-nan value
 
     arr_shape = arr.shape

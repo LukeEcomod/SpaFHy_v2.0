@@ -41,6 +41,11 @@ class SoilGrid_2Dflow(object):
         0.0 — explicit (forward Euler)
         1.0 — implicit (backward Euler)
         0.5 — Crank-Nicolson (default; most stable near impermeable bottom)
+
+    In Cauchy mode, ditch cells use their own groundwater-dependent
+    transmissivity at or below ditch level and the mean of eligible neighbours
+    above it. This also affects lateral flow and rewetting near the threshold.
+    Boundary geometry and the catchment mask must remain fixed after initialization.
     """
     def __init__(self, spara):
         """
@@ -89,7 +94,7 @@ class SoilGrid_2Dflow(object):
             # stream geometry needed for Cauchy flux (currently np.nan for non-streams)
             self.ditch_l = spara['stream_length']  # total stream length
             self.ditch_d = spara['stream_distance']  # average distance to stream
-            self.ditch_d = np.where(self.ditch_d > 0.0, self.ditch_d, 1.0)  # avoid division by zero in S_dd
+            self.ditch_d = np.where(self.ditch_d == 0.0, 1.0, self.ditch_d)  # avoid division by zero in S_dd
 
         # interpolated functions for soil column groundwater depth vs. water storage, transmissivity etc.
         self.wsto_to_gwl = spara['wtso_to_gwl']
@@ -149,9 +154,23 @@ class SoilGrid_2Dflow(object):
         self.gwl[self.lake_interior == 1] = np.nan
         self.H[self.lake_interior == 1] = -999
 
+        if self.ditch_boundary == 'Cauchy':
+            self._lake_tr_neighbours = self._boundary_tr_neighbours(self.lake_h)
+            self._ditch_tr_neighbours = self._boundary_tr_neighbours(self.ditch_h)
+
         # lower boundaries
         #print('spara[deep_z]', spara['deep_z'])
         self.deep_z = spara['deep_z']*-1
+
+        # physical floor for H (gwl cannot go below the impermeable bottom,
+        # self.deep_z); precomputed once since self.ele/self.deep_z are static.
+        # deep_z is NaN outside the catchment mask like deep_id, so the floor
+        # there must NOT be NaN (np.maximum(x, nan) == nan, which would corrupt
+        # the finite -999 outside-catchment sentinel set below) - such cells
+        # get -inf instead, i.e. no effective floor, leaving them untouched.
+        _h_floor_2d = self.ele + self.deep_z
+        self._H_floor_2d = np.where(np.isfinite(_h_floor_2d), _h_floor_2d, -np.inf)
+        self._H_floor = np.ravel(self._H_floor_2d)
 
         # replace nans (values outside catchment area)
         self.H[np.isnan(self.H)] = -999
@@ -188,15 +207,29 @@ class SoilGrid_2Dflow(object):
             
         self.deepmoist[np.isnan(self.gwl)] = np.nan
 
+        # reference groundwater levels for the Koivusalo et al. (2008) Rew formulation,
+        # used by spafhy.py only when BucketGrid/BucketOLFGrid has no explicit root zone
+        # (mirrors SpaFHy_Peat/soilprofile.py)
+        self.rew_gwl_fc0 = spara.get('rew_gwl_fc0', -0.8)
+        self.rew_gwl_fc1 = spara.get('rew_gwl_fc1', -1.3)
+        self.rew_gwl_wp  = spara.get('rew_gwl_wp', -150.1)
+        self.root_fc0 = self._eval_rootmoist_at_gwl(self.rew_gwl_fc0)
+        self.root_fc1 = self._eval_rootmoist_at_gwl(self.rew_gwl_fc1)
+        self.root_wp  = self._eval_rootmoist_at_gwl(self.rew_gwl_wp)
+        self.Rew = np.full_like(self.gwl, 1.0)
+
         # air volume and returnflow
         self.airv_deep = np.maximum(0.0, self.Wsto_deep_max - self.Wsto_deep)
-        #self.qr = np.full_like(self.gwl, 0.0)
+        self.qr = np.full_like(self.gwl, 0.0)
 
         # parameters for 2D solution
         # parameters for solving
         # 0.5 seems to work better when gwl is close to impermeable bottom
         # (probably because transmissivity does not switch between 0. and > 0 as much)
         self.implic = 0.5  # solving method: 0-forward Euler, 1-backward Euler, 0.5-Crank-Nicolson
+        # interface transmissivity averaging: 'harmonic' (default, more restrictive,
+        # dominated by lower-conductivity neighbour) or 'geometric' (earlier model version)
+        self.transmissivity_mean = spara.get('transmissivity_mean', 'harmonic')
 
         # create arrays needed in computation only once
         # previous time step neighboring hydraylic head H (West, East, North, South)
@@ -224,7 +257,67 @@ class SoilGrid_2Dflow(object):
         self.tmstep = 0
         self.spinup_steps = spara.get('spinup_steps', 0)
         self.conv99 = 99
+        # adaptive sub-stepping: if a sub-step fails to converge, retry it as two
+        # half-length sub-steps, up to this many halvings
+        self.max_substep_halvings = spara.get('max_substep_halvings', 6)
+        # absolute floor on sub-step size [d]: halving stops here regardless of
+        # max_substep_halvings, so consecutive hard timesteps (each starting from
+        # the previous day's already-shrunk trial size) can't ratchet down forever
+        self.min_substep_dt = spara.get('min_substep_dt', 0.01171875)  # 16.875 min
+        # bail out of the solution loop and let _adaptive_solve halve dt instead
+        # of going until maxiter - but only while halving is still possible; once
+        # _adaptive_solve can no longer halve (depth/floor limit reached), the full
+        # maxiter budget is used instead since there's no cheaper alternative left
+        self.early_exit_iter = spara.get('early_exit_iter', 10)
+        self.maxiter = spara.get('maxiter', 50)
+        # Picard update damping: Htmp1 = Htmp + picard_relax*(Htmp1_solved - Htmp).
+        # 1.0 (default) is undamped, matching previous behaviour. The per-iteration
+        # |dH|<=0.5 m clamp above only bounds a single iteration's worst-case jump -
+        # it does not stop a genuine oscillating fixed point (head swinging back and
+        # forth by a few cm, well under that clamp, every iteration without ever
+        # settling - seen for deep_id soil types with a steep Tr(gwl) transition
+        # near the water table). Sub-stepping down to min_substep_dt does not fix
+        # this either, since it is not a temporal-stiffness problem. Values <1
+        # (e.g. 0.6-0.8) damp such oscillations.
+        self.picard_relax = spara.get('picard_relax', 1.0)
         #self.totit = 0
+
+    def _boundary_tr_neighbours(self, boundary_h):
+        """Find eligible neighbours once, after the catchment mask is finalized."""
+        valid = np.isfinite(self.cmask)
+        neighbours = []
+        for i, j in zip(*np.where((boundary_h < -eps) & valid)):
+            eligible = []
+            for ni, nj in ((i-1, j), (i+1, j), (i, j-1), (i, j+1)):
+                if (0 <= ni < self.rows and 0 <= nj < self.cols
+                        and boundary_h[ni, nj] > -eps and valid[ni, nj]):
+                    eligible.append((ni, nj))
+            if eligible:
+                neighbours.append(((i, j), eligible))
+        return neighbours
+
+    @staticmethod
+    def _apply_neighbour_transmissivity(Tr, neighbours):
+        for cell, eligible in neighbours:
+            Tr[cell] = np.mean([Tr[neighbour] for neighbour in eligible])
+
+    def _eval_rootmoist_at_gwl(self, gwl_value):
+        """
+        Evaluates gwl_to_rootmoist at a fixed reference groundwater level [m],
+        soiltype-wise or cell-wise depending on self.z_from_gis. Used to derive
+        root_fc0/root_fc1/root_wp reference moistures for the Koivusalo et al.
+        (2008) Rew formulation.
+        """
+        out = np.full_like(self.gwl, np.nan)
+        if not self.z_from_gis:
+            for key, value in self.gwl_to_rootmoist.items():
+                out[self.soiltype == key] = value(gwl_value)
+        else:
+            for i in range(self.gwl_to_rootmoist.shape[0]):
+                for j in range(self.gwl_to_rootmoist.shape[1]):
+                    if np.isfinite(self.cmask[i, j]):
+                        out[i, j] = self.gwl_to_rootmoist[i, j](gwl_value)
+        return out
 
     def rolling_window(self, a, window):
         """
@@ -243,37 +336,229 @@ class SoilGrid_2Dflow(object):
         strides = a.strides + (a.strides[-1],)
         return np.lib.stride_tricks.as_strided(a, shape=shape, strides=strides)
 
-    def run_timestep(self, dt=1.0, RR=0.0):
-
+    def _interface_transmissivity(self, Tr):
         """
-        Advances the 2D groundwater flow model by one timestep.
+        Computes transmissivity at cell interfaces (E-W and N-S) from the two
+        neighbouring cells' transmissivities, using either the harmonic mean
+        (self.transmissivity_mean == 'harmonic', default; more restrictive,
+        dominated by the lower-conductivity neighbour) or the geometric mean
+        (self.transmissivity_mean == 'geometric'; the earlier model version's
+        behaviour, allows relatively more flow).
+        """
+        if self.transmissivity_mean == 'geometric':
+            TrTmpEW = gmean(self.rolling_window(Tr, 2), -1)
+            TrTmpNS = np.transpose(gmean(self.rolling_window(np.transpose(Tr), 2), -1))
+        else:
+            w = self.rolling_window(Tr, 2)
+            d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
+            TrTmpEW = np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0)
+            w = self.rolling_window(np.transpose(Tr), 2)
+            d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
+            TrTmpNS = np.transpose(np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0))
+        return TrTmpEW, TrTmpNS
 
-        Solves the implicit/Crank-Nicolson finite-difference system iteratively
-        until convergence (max head change < x m) or maxiter=y is reached.
-        Transmissivity is updated inside the iteration loop. Stream/lake cells
-        are treated as constant-head boundaries when the neighbouring water table
-        is above the ditch/lake water level.
+    def run_timestep(self, dt=1.0, RR=0.0, TR=0.0):
+        """
+        Advances the 2D groundwater flow model by one timestep by going
+        through it in adaptive sub-steps: if the iteration in
+        _solve_step fails to converge within early_exit_iter iterations (bailing
+        out before the full maxiter number), the sub-step is retried as two
+        half-length sub-steps (recursively, up to max_substep_halvings), which
+        keeps the solve stable when transmissivity is very high
+        (e.g. shallow water table over high-Ksat near-surface soil).
+
+        The sub-step size is remembered across calls: each new sub-step starts
+        at twice the size of the last one that worked (capped at dt), so once a
+        stable smaller step size is found it is reused (and cautiously grown)
+        on subsequent timesteps.
+
+        Every solve attempt runs at least five Picard iterations, both during
+        and after spin-up, before it can satisfy the head convergence criterion.
+
+        Args:
+            dt  (float): Timestep duration [days]. Default 1.0 (daily).
+            RR  (array): Drainage input from BucketGrid to the saturated zone [m].
+            TR  (array): Transpiration sink taken directly from the soil water
+                storage [m]; used when BucketGrid/BucketOLFGrid is run without an
+                explicit root zone (pgen['explicit_rootzone'] = False). Capped so
+                storage cannot be drawn below zero.
+
+        Returns:
+            dict with keys (see _solve_step for full list): rate-type keys
+            (lateral_netflow, netflow_to_ditch, netflow_to_lake, water_closure)
+            are time-weighted averages over the sub-steps; depth-type
+            keys (return_flow, transpiration) are summed; all other keys
+            reflect the state at the end of the full timestep.
+            Ditch and lake runoff are reported as zero at lake interiors
+            inside the catchment so spatial means use the full catchment area.
+        """
+        self.tmstep += 1
+
+        # convergence criteria: looser during spin-up, tighter afterwards
+        crit = 1e-2 if self.tmstep <= self.spinup_steps else 1e-3
+        # implicit solution for spinup, crank-nicholson afterwards
+        self.implic = 1.0 if self.tmstep <= self.spinup_steps else 0.5
+
+        # start at the sub-step size that worked last timestep (doubled), capped at dt,
+        # instead of always retrying (and re-failing) the full dt from scratch
+        substep_dt = min(dt, getattr(self, '_trial_dt', dt))
+
+        combined = None
+        t_elapsed = 0.0
+        overall_min_dt = dt  # smallest sub-step used anywhere this timestep, for logging only
+        while dt - t_elapsed > 1e-9:
+            this_substep = min(substep_dt, dt - t_elapsed)
+            substep_RR = RR * (this_substep / dt)
+            substep_TR = TR * (this_substep / dt)
+
+            self._min_substep_dt = this_substep  # set by _adaptive_solve to the size that actually worked
+            substep_result = self._adaptive_solve(this_substep, substep_RR, substep_TR, crit)
+
+            overall_min_dt = min(overall_min_dt, self._min_substep_dt)
+            w_prev = t_elapsed / (t_elapsed + this_substep)
+            w_new = this_substep / (t_elapsed + this_substep)
+            combined = substep_result if combined is None else self._merge_weighted(combined, substep_result, w_prev, w_new)
+            t_elapsed += this_substep
+
+            # grow after an easy sub-step, shrink to whatever size actually worked after a hard one
+            substep_dt = min(dt, 2.0 * self._min_substep_dt)
+
+        self._trial_dt = substep_dt  # seeds the first sub-step of the next timestep
+
+        # self.qr is set inside _solve_step, once per sub-step, so after a
+        # multi-sub-step day it only holds the LAST sub-step's return flow -
+        # spafhy.py reads this raw attribute (not the returned dict) as QR to
+        # feed BucketGrid/BucketOLFGrid's retflow next timestep, so resync it
+        # to the correctly-summed full-timestep total to avoid silently
+        # dropping the earlier sub-steps' return flow from the water balance
+        self.qr = combined['return_flow'] * 1e-3
+
+        lake_cells = (self.lake_interior == 1) & np.isfinite(self.deep_id)
+        if np.any(lake_cells):
+            combined['netflow_to_ditch'][lake_cells] = 0.0
+            combined['netflow_to_lake'][lake_cells] = 0.0
+
+        if overall_min_dt < dt:
+            print(f'  Timestep {self.tmstep}: dt={dt:.5f} d required sub-stepping down to '
+                  f'{overall_min_dt:.5f} d')
+        return combined
+
+    # rate-type outputs [mm d-1]: time-weighted average across sub-steps
+    _RATE_RESULT_KEYS = ('lateral_netflow', 'netflow_to_ditch', 'netflow_to_lake', 'water_closure')
+    # depth-type outputs [mm]: accumulated depth over the (sub-)period, summed across sub-steps
+    _DEPTH_RESULT_KEYS = ('return_flow', 'transpiration')
+
+    def _snapshot_state(self):
+        """Saves the primary prognostic state (H, gwl, Wsto_deep) before a solve attempt."""
+        return (self.H.copy(), self.gwl.copy(), self.Wsto_deep.copy())
+
+    def _restore_state(self, snapshot):
+        """Restores primary prognostic state saved by _snapshot_state (discards a failed attempt)."""
+        self.H, self.gwl, self.Wsto_deep = (a.copy() for a in snapshot)
+
+    def _merge_weighted(self, earlier, later, w_earlier, w_later):
+        """
+        Combines results from two chronologically sequential (sub-)periods.
+        Rate-type keys are weighted-averaged (w_earlier + w_later should sum to
+        1); depth-type keys are summed; everything else (state) is taken from
+        the later period.
+        """
+        combined = dict(later)
+        for key in self._RATE_RESULT_KEYS:
+            if key in earlier:
+                combined[key] = earlier[key] * w_earlier + later[key] * w_later
+        for key in self._DEPTH_RESULT_KEYS:
+            if key in earlier:
+                combined[key] = earlier[key] + later[key]
+        return combined
+
+    def _adaptive_solve(self, dt_sub, RR_sub, TR_sub, crit, depth=0):
+        """
+        Solves one sub-interval of length dt_sub; on non-convergence, rolls back
+        state and retries as two half-length sub-steps (recursively).
+
+        While further halving is still possible, _solve_step bails out after
+        only self.early_exit_iter Picard iterations - cheaper to retry as a
+        smaller, less stiff sub-step than to grind through more iterations.
+        Once halving is no longer possible (depth or floor limit reached),
+        there's no cheaper alternative left, so _solve_step is allowed to
+        iterate all the way to self.maxiter instead of bailing out early.
+        """
+        snapshot = self._snapshot_state()
+        depth_exhausted = depth >= self.max_substep_halvings
+        floor_reached = dt_sub <= self.min_substep_dt
+        at_floor = depth_exhausted or floor_reached
+        iter_budget = self.maxiter if at_floor else self.early_exit_iter
+        converged, results = self._solve_step(dt_sub, RR_sub, TR_sub, crit, iter_budget)
+
+        if converged or at_floor:
+            if not converged:
+                reason = (f'reached the {self.min_substep_dt:.5f} d minimum sub-step'
+                          if floor_reached else f'after {self.max_substep_halvings} halvings')
+                print(f'  WARNING: sub-step dt={dt_sub:.5f} d (depth {depth}) did not converge '
+                      f'{reason} within {iter_budget} iterations; accepting last iterate')
+                n_cells, deep_id_counts = self._last_non_conv_summary
+                #print(f'  Non-converged cells: {n_cells}')
+                if deep_id_counts is not None:
+                    ids, counts = deep_id_counts
+                    #for did, cnt in zip(ids, counts):
+                        #print(f'    deep_id={int(did)}: {cnt} cells')
+            self._min_substep_dt = min(self._min_substep_dt, dt_sub)
+            return results
+
+        # retry the same interval as two half-length sub-steps, in chronological order
+        self._restore_state(snapshot)
+        half_dt, half_RR, half_TR = dt_sub / 2.0, RR_sub / 2.0, TR_sub / 2.0
+        first = self._adaptive_solve(half_dt, half_RR, half_TR, crit, depth + 1)
+        second = self._adaptive_solve(half_dt, half_RR, half_TR, crit, depth + 1)
+        return self._merge_weighted(first, second, 0.5, 0.5)
+
+    def _solve_step(self, dt, RR, TR, crit, max_iter):
+        """
+        Attempts to advance the 2D groundwater flow model by dt (single Picard/
+        Crank-Nicolson attempt, no sub-stepping). Transmissivity is updated
+        inside the iteration loop. Stream/lake cells are treated as
+        constant-head boundaries when the neighbouring water table is above
+        the ditch/lake water level.
 
         Note:
             dt is in days. Transmissivity lookup tables are pre-converted to
             [m2 d-1] in gwl_Wsto / gwl_Wsto_vectorized.
 
         Args:
-            dt  (float): Timestep duration [days]. Default 1.0 (daily).
-            RR  (array): Drainage input from BucketGrid to the saturated zone [m].
+            dt       (float): Timestep (or sub-step) duration [days].
+            RR       (array): Drainage input from BucketGrid to the saturated zone [m].
+            TR       (array): Transpiration sink taken directly from the soil water
+                storage [m]. Capped so storage cannot be drawn below zero.
+            crit     (float): Convergence criterion [m] for the Picard iteration.
+            max_iter   (int): Iteration count at which to give up (converged=False)
+                if not yet converged; set by _adaptive_solve to self.early_exit_iter
+                while halving is still possible, self.maxiter once it isn't. The
+                loop itself never runs past self.maxiter regardless of max_iter.
 
         Returns:
-            dict with keys:
-                'ground_water_level'  [m]:      updated groundwater level below surface
-                'lateral_netflow'     [mm d-1]: net lateral flow (positive = outflow)
-                'netflow_to_ditch'    [mm d-1]: net flow into streams/ditches
-                'water_closure'       [mm d-1]: mass balance error (should be ~0)
-                'water_storage'       [mm]:     deep soil water storage
-                'return_flow'         [mm]:     return flow to BucketGrid (when gwl > 0)
-                'transmissivity'      [m2 d-1]: mean transmissivity of the grid
+            (converged, results):
+                converged (bool): whether conv1 < crit was reached after at least
+                    five iterations within the iteration budget.
+                results (dict) with keys:
+                    'ground_water_level'  [m]:      updated groundwater level below surface
+                    'lateral_netflow'     [mm d-1]: net lateral flow (positive = inflow)
+                    'netflow_to_ditch'    [mm d-1]: net flow into streams/ditches;
+                        includes lake flow when ditch_boundary is Dirichlet
+                    'netflow_to_lake'     [mm d-1]: net flow into lakes in Cauchy mode
+                    'water_closure'       [mm d-1]: mass balance error (should be ~0)
+                    'water_storage'       [mm]:     deep soil water storage
+                    'return_flow'         [mm]:     return flow to BucketGrid (when gwl > 0)
+                    'transpiration'       [mm]:     transpiration actually extracted (after capping)
+                    'transpiration_limitation' [-]: relative extractable water (REW), Koivusalo et al. (2008)
+                    'transmissivity'      [m2 d-1]: mean transmissivity of the grid
         """
 
         
+        min_iter = 5
+        if self.maxiter < min_iter or max_iter < min_iter:
+            raise ValueError('Picard iteration limits must be at least 5')
+
         #***********REMIND: map of array*******************
         #2D array: indices i row, j col
         #Flattened array: n from 0 to rows*cols: n=i*cols+j
@@ -281,11 +566,20 @@ class SoilGrid_2Dflow(object):
         #East element: n=i*cols+1
         #North element: n=i*cols+j-cols
         #South element: n=i*cols-j+cols
-    
-        self.tmstep += 1
 
-        # for computing mass balance later, RR: drainage from bucketgrid
-        S = RR
+        # transpiration cannot draw storage below zero (Rew already limits demand upstream in CanopyGrid)
+        TR = np.minimum(TR, np.maximum(self.Wsto_deep, 0.0))
+        self.tr_deep = TR
+
+        # physical floor: gwl cannot go below the profile's impermeable bottom
+        # (self.deep_z, a negative depth) - applied here (before self.H is used
+        # anywhere below) so a state that already drifted past it on a previous
+        # timestep can't keep feeding the interp1d extrapolation region that
+        # drives a self-sustaining Picard oscillation
+        self.H = np.maximum(self.H, self._H_floor_2d)
+
+        # for computing mass balance later, RR: drainage from bucketgrid; TR: transpiration sink
+        S = RR - TR
         S[np.isnan(S)] = 0.0
 
         state0 = self.Wsto_deep + S # [m]
@@ -356,9 +650,19 @@ class SoilGrid_2Dflow(object):
 
         H_neighbours_2d = np.reshape(H_neighbours,(self.rows,self.cols))
 
-        # Transmissivity: for active BC nodes use mean H of neighbours, not the (possibly deep) BC level
-        H_for_Tr = np.where((bc_h_2d < -eps) & (H_neighbours_2d > self.ele + bc_h_2d),
-                            H_neighbours_2d, self.H)
+        # Transmissivity: under Dirichlet, ditch+lake cells share bc_h_2d and use
+        # mean H of active neighbours (no separate mean-of-Tr mechanism exists
+        # there, unlike Cauchy's ditch/lake treatment below), instead of the
+        # (possibly deep) BC level which would restrict transmissivity too much.
+        # Under Cauchy, bc_h_2d is lake_h only - lakes get the mean-of-neighbours'
+        # own Tr treatment below instead, since substituting a neighbour's HEAD
+        # here could land the lake's Tr(gwl) lookup in a neighbour-specific
+        # extreme near-surface Ksat zone that has nothing to do with the lake.
+        if self.ditch_boundary == 'Dirichlet':
+            H_for_Tr = np.where((bc_h_2d < -eps) & (H_neighbours_2d > self.ele + bc_h_2d),
+                                H_neighbours_2d, self.H)
+        else:
+            H_for_Tr = self.H
 
         # transmissivities based on gwl
         if not self.z_from_gis:
@@ -370,30 +674,17 @@ class SoilGrid_2Dflow(object):
                     if np.isfinite(self.cmask[i,j]):
                         self.Tr0[i,j] = self.gwl_to_Tr[i,j](H_for_Tr[i,j] - self.ele[i,j])
 
-        # For Cauchy ditch cells: set Tr to mean of aquifer neighbours
+        # Freeze the treatment for this substep to prevent threshold oscillation.
+        ditch_neighbour_tr = ((self.ditch_h < -eps) & np.isfinite(self.cmask)
+                              & (self.H > self.ele + self.ditch_h))
         if self.ditch_boundary == 'Cauchy':
-            for i in range(self.rows):
-                for j in range(self.cols):
-                    if self.ditch_h[i,j] < -eps:
-                        nbr = []
-                        if i > 0 and self.ditch_h[i-1,j] > -eps and np.isfinite(self.cmask[i-1,j]):
-                            nbr.append(self.Tr0[i-1,j])
-                        if i < self.rows-1 and self.ditch_h[i+1,j] > -eps and np.isfinite(self.cmask[i+1,j]):
-                            nbr.append(self.Tr0[i+1,j])
-                        if j > 0 and self.ditch_h[i,j-1] > -eps and np.isfinite(self.cmask[i,j-1]):
-                            nbr.append(self.Tr0[i,j-1])
-                        if j < self.cols-1 and self.ditch_h[i,j+1] > -eps and np.isfinite(self.cmask[i,j+1]):
-                            nbr.append(self.Tr0[i,j+1])
-                        if nbr:
-                            self.Tr0[i,j] = np.mean(nbr)
+            active_ditch_neighbours = [entry for entry in self._ditch_tr_neighbours
+                                       if ditch_neighbour_tr[entry[0]]]
+            self._apply_neighbour_transmissivity(self.Tr0, self._lake_tr_neighbours)
+            self._apply_neighbour_transmissivity(self.Tr0, active_ditch_neighbours)
 
-        # transmissivity at cell interfaces: harmonic mean of the two neighbouring cells
-        w = self.rolling_window(self.Tr0, 2)
-        d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
-        TrTmpEW = np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0)           # harmonic mean
-        w = self.rolling_window(np.transpose(self.Tr0), 2)
-        d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
-        TrTmpNS = np.transpose(np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0))  # harmonic mean
+        # transmissivity at cell interfaces (harmonic or geometric mean, see self.transmissivity_mean)
+        TrTmpEW, TrTmpNS = self._interface_transmissivity(self.Tr0)
         self.TrW0[:,1:] = TrTmpEW
         self.TrE0[:,:-1] = TrTmpEW
         self.TrN0[1:,:] = TrTmpNS
@@ -420,13 +711,18 @@ class SoilGrid_2Dflow(object):
         TrS1 = TrS0.copy()
 
         # hydraulic heads, new iteration and old iteration
-        Htmp = self.H.copy()
-        Htmp1 = self.H.copy()
+        # physical floor: gwl cannot go below the profile's impermeable bottom
+        # (self.deep_z, a negative depth). Without this, a cell can numerically
+        # drift far outside the tabulated gwl_to_Tr/gwl_to_C range, where
+        # interp1d(fill_value='extrapolate') can behave wildly and drive a
+        # self-sustaining oscillation that no amount of sub-stepping/damping
+        # escapes (seen as gwl stuck at ~-24 m next to a -0.26 m ditch cell)
+        H_floor = self._H_floor  # raveled version used inside the loop below
+        Htmp = np.maximum(self.H.copy(), self._H_floor_2d)
+        Htmp1 = Htmp.copy()
 
-        # convergence criteria: looser during spin-up, tighter afterwards
-        crit = 1e-2 if self.tmstep <= self.spinup_steps else 1e-3
-        # implicit solution for spinup, crank-nicholson afterwards
-        self.implic = 1.0 if self.tmstep <= self.spinup_steps else 0.5
+        # crit and self.implic are set once per external timestep in run_timestep()
+        # (constant across any internal sub-steps of the same timestep)
 
         # Precompute transmissivity at ditch water level (constant throughout iteration)
         # T(ditch_h) is the transmissivity of the saturated zone below the ditch level.
@@ -444,63 +740,41 @@ class SoilGrid_2Dflow(object):
                             Tr_ditch_2d[i, j] = self.gwl_to_Tr[i, j](self.ditch_h[i, j])
             Tr_ditch = np.ravel(Tr_ditch_2d)
 
-        maxiter = 100
-        update_Tr_in_loop = True
+        converged = False
 
-        for it in range(maxiter):
-            if update_Tr_in_loop:
-                # transmissivity [m2 d-1] to neighbouring cells with HTmp1
-                # for lake nodes that are active, transmissivity calculated based on mean H of
-                # neighboring nodes, not lake depth which would restrict transmissivity too much
+        for it in range(self.maxiter):
+            # transmissivity [m2 d-1] to neighbouring cells with HTmp1
+            # see the pre-loop Tr0 computation above for why lakes are
+            # excluded from the H_neighbours substitution under Cauchy
+            if self.ditch_boundary == 'Dirichlet':
                 H_for_Tr = np.where((bc_h_2d < -eps) & (H_neighbours_2d > self.ele + bc_h_2d),
                                     H_neighbours_2d, Htmp)
-                # transmissivities based on gwl
-                if not self.z_from_gis:
-                    for key, value in self.gwl_to_Tr.items():
-                        self.Tr1[self.soiltype == key] = value(H_for_Tr[self.soiltype == key] - self.ele[self.soiltype == key])
-                elif self.z_from_gis:
-                    for i in range(self.gwl_to_Tr.shape[0]):
-                        for j in range(self.gwl_to_Tr.shape[1]):
-                            if np.isfinite(self.cmask[i,j]):
-                                self.Tr1[i,j] = self.gwl_to_Tr[i,j](H_for_Tr[i,j] - self.ele[i,j])
-
-                # For Cauchy ditch cells: set Tr to mean of aquifer neighbours
-                if self.ditch_boundary == 'Cauchy':
-                    for i in range(self.rows):
-                        for j in range(self.cols):
-                            if self.ditch_h[i,j] < -eps:
-                                nbr = []
-                                if i > 0 and self.ditch_h[i-1,j] > -eps and np.isfinite(self.cmask[i-1,j]):
-                                    nbr.append(self.Tr1[i-1,j])
-                                if i < self.rows-1 and self.ditch_h[i+1,j] > -eps and np.isfinite(self.cmask[i+1,j]):
-                                    nbr.append(self.Tr1[i+1,j])
-                                if j > 0 and self.ditch_h[i,j-1] > -eps and np.isfinite(self.cmask[i,j-1]):
-                                    nbr.append(self.Tr1[i,j-1])
-                                if j < self.cols-1 and self.ditch_h[i,j+1] > -eps and np.isfinite(self.cmask[i,j+1]):
-                                    nbr.append(self.Tr1[i,j+1])
-                                if nbr:
-                                    self.Tr1[i,j] = np.mean(nbr)
-                
-                w = self.rolling_window(self.Tr1, 2)
-                d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
-                TrTmpEW = np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0)           # harmonic mean
-                w = self.rolling_window(np.transpose(self.Tr1), 2)
-                d = np.where(w[...,0]+w[...,1] > 0, w[...,0]+w[...,1], 1.0)  # safe denominator
-                TrTmpNS = np.transpose(np.where(w[...,0]+w[...,1] > 0, 2*w[...,0]*w[...,1] / d, 0.0))  # harmonic mean
-                self.TrW1[:,1:] = TrTmpEW
-                self.TrE1[:,:-1] = TrTmpEW
-                self.TrN1[1:,:] = TrTmpNS
-                self.TrS1[:-1,:]=TrTmpNS
-                del TrTmpEW, TrTmpNS
-                # ravel 2D arrays
-                TrW1 = np.ravel(self.TrW1); TrE1= np.ravel(self.TrE1)
-                TrN1 = np.ravel(self.TrN1); TrS1 = np.ravel(self.TrS1)
             else:
-                # from previous timestep
-                TrW1 = TrW0.copy()
-                TrE1 = TrE0.copy()
-                TrN1 = TrN0.copy()
-                TrS1 = TrS0.copy()
+                H_for_Tr = Htmp
+            # transmissivities based on gwl
+            if not self.z_from_gis:
+                for key, value in self.gwl_to_Tr.items():
+                    self.Tr1[self.soiltype == key] = value(H_for_Tr[self.soiltype == key] - self.ele[self.soiltype == key])
+            elif self.z_from_gis:
+                for i in range(self.gwl_to_Tr.shape[0]):
+                    for j in range(self.gwl_to_Tr.shape[1]):
+                        if np.isfinite(self.cmask[i,j]):
+                            self.Tr1[i,j] = self.gwl_to_Tr[i,j](H_for_Tr[i,j] - self.ele[i,j])
+
+            # Lake values must be updated before adjacent ditch values.
+            if self.ditch_boundary == 'Cauchy':
+                self._apply_neighbour_transmissivity(self.Tr1, self._lake_tr_neighbours)
+                self._apply_neighbour_transmissivity(self.Tr1, active_ditch_neighbours)
+            
+            TrTmpEW, TrTmpNS = self._interface_transmissivity(self.Tr1)
+            self.TrW1[:,1:] = TrTmpEW
+            self.TrE1[:,:-1] = TrTmpEW
+            self.TrN1[1:,:] = TrTmpNS
+            self.TrS1[:-1,:]=TrTmpNS
+            del TrTmpEW, TrTmpNS
+            # ravel 2D arrays
+            TrW1 = np.ravel(self.TrW1); TrE1= np.ravel(self.TrE1)
+            TrN1 = np.ravel(self.TrN1); TrS1 = np.ravel(self.TrS1)
 
             # differential water capacity dSto/dh
             if not self.z_from_gis:
@@ -570,12 +844,12 @@ class SoilGrid_2Dflow(object):
                 }
                 nan_terms = [name for name, arr in terms.items() if np.any(~np.isfinite(arr[bad_rhs]))]
                 bad_2d = np.argwhere(np.reshape(bad_rhs, (self.rows, self.cols)))
-                print(f'  WARNING: {np.sum(bad_rhs)} cell(s) with NaN rhs at timestep {self.tmstep}, it {it}, NaN in: {nan_terms}')
+                #print(f'  WARNING: {np.sum(bad_rhs)} cell(s) with NaN rhs at timestep {self.tmstep}, it {it}, NaN in: {nan_terms}')
                 for idx in bad_2d[:3]:
                     i, j = idx
                     k = i * self.cols + j
-                    print(f'    [{i},{j}] Htmp={Htmp[k]:.3f}, ele={self.ele[i,j]:.3f}, gwl={Htmp[k]-self.ele[i,j]:.3f}'
-                          f', alfa={alfa[k]:.4g}, Wsto={Wsto_deep[k]:.4g}, Wtso1={np.ravel(self.Wtso1_deep)[k]:.4g}')
+                    #print(f'    [{i},{j}] Htmp={Htmp[k]:.3f}, ele={self.ele[i,j]:.3f}, gwl={Htmp[k]-self.ele[i,j]:.3f}'
+                    #      f', alfa={alfa[k]:.4g}, Wsto={Wsto_deep[k]:.4g}, Wtso1={np.ravel(self.Wtso1_deep)[k]:.4g}')
                 a_d[bad_rhs] = 1.0
                 hs[bad_rhs] = Htmp[bad_rhs]
 
@@ -584,6 +858,14 @@ class SoilGrid_2Dflow(object):
             # Solve: A*Htmp1 = hs
             Htmp1 = linalg.spsolve(A,hs)
 
+            # keep the iterate within the tabulated gwl range (see H_floor above)
+            Htmp1 = np.maximum(Htmp1, H_floor)
+
+            # Use the undamped Picard residual for convergence and diagnostics.
+            head_diff = np.abs(Htmp1 - Htmp)
+            conv1 = np.max(head_diff)
+            max_index = np.unravel_index(np.argmax(head_diff), (self.rows, self.cols))
+
             # Diagnose cells with large head change before clamping
             large_diff = np.abs(Htmp1 - Htmp) > 0.5
             if np.any(large_diff):
@@ -591,43 +873,42 @@ class SoilGrid_2Dflow(object):
                 Htmp_2d  = np.reshape(Htmp,  (self.rows, self.cols))
                 Htmp1_2d = np.reshape(Htmp1, (self.rows, self.cols))
                 problem_indices = np.argwhere(large_diff_2d)
-                print(f'Timestep: {self.tmstep}, it: {it+1}, cells with |dH|>0.5m: {len(problem_indices)}')
+                #print(f'Timestep: {self.tmstep}, it: {it+1}, cells with |dH|>0.5m: {len(problem_indices)}')
                 for idx in problem_indices[:2]:  # print at most 5 cells
                     i, j = idx
-                    print(f'  [{i},{j}] gwl: {Htmp_2d[i,j]-self.ele[i,j]:.3f} -> {Htmp1_2d[i,j]-self.ele[i,j]:.3f} m'
-                          f', ditch_h: {self.ditch_h[i,j]:.3f}'
-                          f', C_dd: {C_dd[i*self.cols+j]:.4f} m2/d'
-                          f', Tr: {self.Tr1[i,j]:.4f} m2/d')
+                    #print(f'  [{i},{j}] gwl: {Htmp_2d[i,j]-self.ele[i,j]:.3f} -> {Htmp1_2d[i,j]-self.ele[i,j]:.3f} m'
+                    #      f', ditch_h: {self.ditch_h[i,j]:.3f}'
+                    #      f', C_dd: {C_dd[i*self.cols+j]:.4f} m2/d'
+                    #      f', Tr: {self.Tr1[i,j]:.4f} m2/d')
                     
             if self.tmstep <= self.spinup_steps:
                 Htmp1 = np.where(np.abs(Htmp1-Htmp)> 2.0, Htmp + 0.5*np.sign(Htmp1-Htmp), Htmp1)
             if self.tmstep > self.spinup_steps:
                 Htmp1 = np.where(np.abs(Htmp1-Htmp)> 0.5, Htmp + 0.5*np.sign(Htmp1-Htmp), Htmp1)
 
-            conv1 = np.max(np.abs(Htmp1 - Htmp))
-                      
-            max_index = np.unravel_index(np.argmax(np.abs(Htmp1 - Htmp)),(self.rows,self.cols))
+            # damp the update to stop oscillation (no-op when picard_relax == 1.0)
+            if self.picard_relax != 1.0:
+                Htmp1 = Htmp + self.picard_relax * (Htmp1 - Htmp)
 
-            # especially near profile bottom, solution oscillates so added these steps to avoid that
-            if it > 40:
-                Htmp = 0.25*Htmp1+0.75*Htmp
-            elif it > 20:
-                Htmp = 0.5*Htmp1+0.5*Htmp
-            else:
-                Htmp = Htmp1.copy()
+            # no iteration-count-based relaxation needed: adaptive sub-stepping now
+            # handles the oscillation/stiffness this used to be a workaround for
+            Htmp = Htmp1.copy()
 
             Htmp = np.reshape(Htmp,(self.rows,self.cols))
 
             # print to get sense what's happening when problems in convergence
             if it > 90:
-                print('\t', 'iterations:', it, ' con1:', conv1, 
+                print('\t', 'iterations:', it, ' con1:', conv1,
                       ' max_index:', max_index, ' self.ditch_h[max_index]', self.ditch_h[max_index],
                       ' H[max_index]', Htmp[max_index]-self.ele[max_index])
 
-            if conv1 < crit:
+            if it + 1 >= min_iter and conv1 < crit:
+                converged = True
                 break
+            if it + 1 >= max_iter:
+                break  # bail out early (converged stays False); _adaptive_solve halves dt and retries
             # end of iteration loop
-        if it == 99:
+        if not converged:
             self.conv99 += 1
         Htmp = np.reshape(Htmp,(self.rows,self.cols))
 
@@ -644,19 +925,19 @@ class SoilGrid_2Dflow(object):
 
         i, j = max_index
         deep_id_val = self.deep_id[i, j] if hasattr(self, 'deep_id') else 'N/A'
-        print(f'Timestep: {self.tmstep}, iterations: {it}, worst conv1: {conv1:.4f} m'
-              f' at [{i},{j}] gwl: {Htmp[i,j]-self.ele[i,j]:.3f} m'
-              f', ditch_h: {self.ditch_h[i,j]:.3f}'
-              f', Tr: {self.Tr1[i,j]:.4f} m2/d'
-              f', deep_id: {deep_id_val}')
-        if it == 99:
-            non_conv = np.abs(np.reshape(Htmp1, (self.rows, self.cols)) - Htmp) > crit
+        #print(f'Timestep: {self.tmstep}, iterations: {it}, worst conv1: {conv1:.4f} m'
+        #      f' at [{i},{j}] gwl: {Htmp[i,j]-self.ele[i,j]:.3f} m'
+        #      f', ditch_h: {self.ditch_h[i,j]:.3f}'
+        #      f', Tr: {self.Tr1[i,j]:.4f} m2/d'
+        #      f', deep_id: {deep_id_val}')
+        if not converged:
+            # uses head_diff from the breaking iteration (Htmp already equals Htmp1 by this point)
+            # stored (not printed here) since this attempt may still be resolved by halving;
+            # _adaptive_solve prints it only if this non-converged result ends up being accepted
+            non_conv = np.reshape(head_diff, (self.rows, self.cols)) > crit
             non_conv &= np.isfinite(self.ele)
-            print(f'  Non-converged cells: {np.sum(non_conv)}')
-            if hasattr(self, 'deep_id'):
-                ids, counts = np.unique(self.deep_id[non_conv], return_counts=True)
-                for did, cnt in zip(ids, counts):
-                    print(f'    deep_id={int(did)}: {cnt} cells')
+            self._last_non_conv_summary = (int(np.sum(non_conv)),
+                np.unique(self.deep_id[non_conv], return_counts=True) if hasattr(self, 'deep_id') else None)
         
         # lateral flow [m d-1] is calculated in two parts: one depending on previous time step
         # and other on current time step (lateral flowsee 2/2). Their weighting depends
@@ -723,8 +1004,14 @@ class SoilGrid_2Dflow(object):
                         self.Wsto_deep[i,j] = self.gwl_to_wsto[i,j](self.H[i,j] - self.ele[i,j])  
                         self.deepmoist[i,j] = self.gwl_to_rootmoist[i,j](self.gwl[i,j])
 
+        # Koivusalo et al. 2008 HESS without wet side limit (SpaFHy_Peat/soilprofile.py)
+        self.Rew = np.where(self.deepmoist > self.root_fc1,
+                            np.minimum(1.0, 0.5*(1 + (self.deepmoist - self.root_fc1)/(self.root_fc0 - self.root_fc1))),
+                            np.maximum(0.0, 0.5*(self.deepmoist - self.root_wp)/(self.root_fc1 - self.root_wp))
+                            )
+
         # The difference is the return flow to bucketgrid
-        qr = Wsto_before_qr - self.Wsto_deep
+        self.qr = Wsto_before_qr - self.Wsto_deep
 
         # air volume
         self.airv_deep = np.maximum(0.0, self.Wsto_deep_max - self.Wsto_deep)
@@ -733,11 +1020,11 @@ class SoilGrid_2Dflow(object):
             # Lakes are constant-head: netflow to lake from mass balance
             netflow_to_lake = np.where(
                 (self.lake_h < -eps) & (H_neighbours_2d > self.ele + self.lake_h),
-                state0 - np.reshape(S_dd,(self.rows,self.cols)) - self.Wsto_deep - qr - lateral_flow * dt,
+                state0 - np.reshape(S_dd,(self.rows,self.cols)) - self.Wsto_deep - self.qr - lateral_flow * dt,
                 0.0)
 
             # mass balance error [m]
-            mbe = (state0 - np.reshape(S_dd,(self.rows,self.cols)) - self.Wsto_deep - qr - lateral_flow * dt
+            mbe = (state0 - np.reshape(S_dd,(self.rows,self.cols)) - self.Wsto_deep - self.qr - lateral_flow * dt
                    - netflow_to_lake * dt)
             mbe = np.where(self.lake_h < -eps, 0.0, mbe)
 
@@ -751,13 +1038,15 @@ class SoilGrid_2Dflow(object):
 
             results = {
                     'ground_water_level': h_out,  # [m]
-                    'lateral_netflow': -lateral_flow * 1e3 / dt,  # [mm d-1]
+                    'lateral_netflow': -lateral_flow * 1e3,  # [mm d-1]
                     'netflow_to_ditch': netflow_to_ditch * 1e3 / dt,  # [mm d-1]
                     'netflow_to_lake': netflow_to_lake * 1e3 / dt,  # [mm d-1]
                     'water_closure': mbe * 1e3 / dt,  # [mm d-1]
                     'water_storage': Wsto_deep_out * 1e3,  # [mm]
-                    'return_flow': qr * 1e3,  # [mm]
+                    'return_flow': self.qr * 1e3,  # [mm]
+                    'transpiration': self.tr_deep * self.cmask * 1e3,  # [mm]
                     'moisture_deep': self.deepmoist * self.cmask,  # [m3 m-3]
+                    'transpiration_limitation': self.Rew * self.cmask,  # [-]
                     'transmissivity': np.nanmean([TrW, TrE, TrN, TrS], axis=0),  # [m2 d-1]
                     'transmissivity_W': TrW,  # [m2 d-1]
                     'transmissivity_E': TrE,  # [m2 d-1]
@@ -766,13 +1055,10 @@ class SoilGrid_2Dflow(object):
                     }
 
         else:  # Dirichlet: ditches+lakes are constant-head, netflow_to_ditch from mass balance
-            netflow_to_ditch = np.where(self.ditch_h < -eps,
-                                        state0 - self.Wsto_deep - lateral_flow * dt, 0.0)
-            netflow_to_ditch += np.where(self.ditch_h < -eps, Wsto_before_qr - self.Wsto_deep, 0.)
-
-            # mass balance error [m]
-            mbe = (state0 - self.Wsto_deep - qr - lateral_flow * dt)
-            mbe = np.where(self.ditch_h < -eps, 0.0, mbe)
+            mbe = (state0 - self.Wsto_deep - self.qr - lateral_flow * dt)
+            active_boundary = (bc_h_2d < -eps) & (H_neighbours_2d > self.ele + bc_h_2d)
+            netflow_to_ditch = np.where(active_boundary, mbe, 0.0)
+            mbe = mbe - netflow_to_ditch
 
             # outputs multiplied by cmask
             h_out = self.gwl.copy() * self.cmask
@@ -783,12 +1069,16 @@ class SoilGrid_2Dflow(object):
 
             results = {
                     'ground_water_level': h_out,  # [m]
-                    'lateral_netflow': -lateral_flow * 1e3 / dt,  # [mm d-1]
+                    'lateral_netflow': -lateral_flow * 1e3,  # [mm d-1]
                     'netflow_to_ditch': netflow_to_ditch * 1e3 / dt,  # [mm d-1]
+                    # Dirichlet merges lakes into ditch_h (see __init__), so lake flow is
+                    'netflow_to_lake': np.zeros_like(netflow_to_ditch) * self.cmask,  # [mm d-1]
                     'water_closure': mbe * 1e3 / dt,  # [mm d-1]
                     'water_storage': Wsto_deep_out * 1e3,  # [mm]
-                    'return_flow': qr * 1e3,  # [mm]
+                    'return_flow': self.qr * 1e3,  # [mm]
+                    'transpiration': self.tr_deep * self.cmask * 1e3,  # [mm]
                     'moisture_deep': self.deepmoist * self.cmask,  # [m3 m-3]
+                    'transpiration_limitation': self.Rew * self.cmask,  # [-]
                     'transmissivity': np.nanmean([TrW, TrE, TrN, TrS], axis=0),  # [m2 d-1]
                     'transmissivity_W': TrW,  # [m2 d-1]
                     'transmissivity_E': TrE,  # [m2 d-1]
@@ -796,10 +1086,20 @@ class SoilGrid_2Dflow(object):
                     'transmissivity_S': TrS,  # [m2 d-1]
                     }
 
-        return results
+        return converged, results
 
 
-def gwl_Wsto(z, pF, grid_step=-0.01, Ksat=None, root=False):
+def _extend_root_gwl_grid(gwl, root_min_gwl):
+    """Extend the root-moisture grid to the deepest required groundwater level."""
+    if not np.isfinite(root_min_gwl):
+        raise ValueError('root_min_gwl must be finite')
+    if root_min_gwl >= gwl[-1]:
+        return gwl
+    extension = np.arange(gwl[-1] - 0.1, root_min_gwl, -0.1)
+    return np.concatenate((gwl, extension, [root_min_gwl]))
+
+
+def gwl_Wsto(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_gwl=-150.1):
     """
     Builds scipy interpolation functions relating groundwater level (gwl) to
     soil column water storage, transmissivity, and differential water capacity
@@ -819,6 +1119,9 @@ def gwl_Wsto(z, pF, grid_step=-0.01, Ksat=None, root=False):
                            Required unless root=True.
         root      (bool):  If True, returns only the gwl → root zone moisture
                            function instead of the full set.
+        root_min_gwl (float): Deepest reference or possible groundwater level [m]
+                           for the root-moisture lookup. Ignored unless root=True.
+                           The extended portion uses 0.1 m spacing.
 
     Returns:
         dict with keys (unless root=True, which returns only 'to_rootmoist'):
@@ -832,7 +1135,8 @@ def gwl_Wsto(z, pF, grid_step=-0.01, Ksat=None, root=False):
     dz[1:] = z[:-1] - z[1:] # profile depths into profile thicknesses
 
     # finer grid for calculating wsto to avoid discontinuity in C (dWsto/dGWL)
-    z_fine= (np.arange(0, min(z), grid_step) - grid_step).astype(np.float64)
+    z_fine = np.arange(0, min(z), grid_step)
+    z_fine = (z_fine + grid_step if root else z_fine - grid_step).astype(np.float64)
     dz_fine = z_fine*0.0 - grid_step
     z_mid_fine = dz_fine / 2 - np.cumsum(dz_fine)
 
@@ -851,15 +1155,17 @@ def gwl_Wsto(z, pF, grid_step=-0.01, Ksat=None, root=False):
 
     # --------- connection between gwl and Wsto, Tr, C------------
     gwl = np.arange(1.0, min(z)-5, grid_step)
-    # solve water storage corresponding to gwls
-    Wsto_deep = [sum(h_to_cellmoist(pF_fine, g - z_mid_fine, dz_fine) * dz_fine)
-            + max(0.0,g) for g in gwl]  # water storage above ground surface == gwl
 
     if root:
+        gwl = _extend_root_gwl_grid(gwl, root_min_gwl)
         Wsto_deep = [sum(h_to_cellmoist(pF_fine, g - z_mid_fine, dz_fine) * dz_fine) for g in gwl]
         Wsto_deep = Wsto_deep/sum(dz)
         GwlToWsto = interp1d(np.array(gwl), np.array(Wsto_deep), fill_value='extrapolate')
         return {'to_rootmoist': GwlToWsto}
+
+    # solve water storage corresponding to gwls
+    Wsto_deep = [sum(h_to_cellmoist(pF_fine, g - z_mid_fine, dz_fine) * dz_fine)
+            + max(0.0,g) for g in gwl]  # water storage above ground surface == gwl
 
     # solve transmissivity corresponding to gwls
     Tr = [transmissivity(dz, Ksat, g) * 86400. for g in gwl]  # [m2 d-1]
@@ -981,12 +1287,12 @@ def transmissivity(dz, Ksat, gwl):
     Trans = Ksat * dz_sat
 
     # sum over layers
-    Tr = np.maximum(sum(Trans), 1e-4 / 86400)
+    Tr = np.maximum(sum(Trans), 1e-5 / 86400)
 
     return Tr
 
 
-def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
+def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False, root_min_gwl=-150.1):
     """
     Builds per-cell scipy interpolation functions relating groundwater level
     to soil column water storage, transmissivity, and differential water
@@ -1006,6 +1312,10 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
         Ksat      (array):             Saturated hydraulic conductivity [m s-1] per
                                        cell/layer. Required unless root=True.
         root      (bool):              If True, returns only gwl → root zone moisture.
+        root_min_gwl (float):          Deepest reference or possible groundwater
+                                       level [m] for the root-moisture lookup.
+                                       Ignored unless root=True. The extended
+                                       portion uses 0.1 m spacing.
 
     Returns:
         dict with keys (unless root=True, which returns only 'to_rootmoist'):
@@ -1015,7 +1325,7 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
             'to_Tr'    list of callables: gwl → transmissivity [m2 d-1] per cell
     """
     # Ensure z is a NumPy array
-    z = np.array(z, dtype=np.float32)
+    z = np.asarray(z, dtype=np.float32 if grid_step == 'var' else float)
     pF = np.array(pF)
 
     if z.ndim == 1:
@@ -1027,22 +1337,19 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
 
     dz = np.abs(z)
     dz = np.hstack((dz[:, :1], np.diff(dz, axis=1)))
+    z_min = np.nanmin(z, axis=1)
     
     if isinstance(grid_step, float):
-        z_min = np.min(z, axis=1)
-        max_len = int(np.abs(np.nanmin(z_min)) / np.abs(grid_step)) + 1
-        z_fine = np.tile(np.arange(0., grid_step * max_len, grid_step), (z.shape[0], 1)) + grid_step
-        z_fine = z_fine.astype(np.float32)
-        z_fine[z_fine < z_min[:, None]] = np.nan
-        dz_fine = z_fine*0.0 - grid_step
-        z_mid_fine = dz_fine / 2 - np.cumsum(dz_fine, axis=1)
-        ix = np.full((z_fine.shape), np.nan)
-        # Expand z along the second axis to match z_fine's shape (broadcasting)
-        z_expanded = np.expand_dims(z, axis=1)  # Shape: (rows, 1, cols)
-        z_fine_expanded = np.expand_dims(z_fine, axis=2)  # Shape: (rows, fine_steps, 1)    
+        # Include exact layer boundaries so the last partial interval is not lost.
+        regular = np.arange(grid_step, np.min(z_min), grid_step)
+        regular = np.where(regular > z_min[:, None], regular, np.nan)
+        lower = -np.sort(-np.concatenate((regular, z), axis=1), axis=1)
+        upper = np.concatenate((np.zeros((len(z), 1)), lower[:, :-1]), axis=1)
+        dz_fine = upper - lower
+        z_mid_fine = (upper + lower) / 2
+        layer_depths = z_mid_fine
 
     elif grid_step == 'var':
-        z_min = np.min(z, axis=1).astype(np.float32)
         z_min_min = np.nanmin(z_min)
         limits = [-1, -5, z_min_min]
         steps = [-0.01, -0.05, -0.3]
@@ -1057,15 +1364,17 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
         # Compute dz_fine
         dz_fine = np.abs(np.diff(z_fine, axis=1))  # Compute differences along the second axis
         # Insert the first element (z_fine[:, 0] - 0) at the beginning
-        dz_fine = np.hstack([z_fine[:, [0]], dz_fine])
+        first_dz = np.abs(z_fine[:, [0]]) if root else z_fine[:, [0]]
+        dz_fine = np.hstack([first_dz, dz_fine])
         z_mid_fine = dz_fine / 2 - np.cumsum(dz_fine, axis=1)
-        ix = np.full((z_fine.shape), np.nan)
-        # Expand z along the second axis to match z_fine's shape (broadcasting)
-        z_expanded = np.expand_dims(z, axis=1)  # Shape: (rows, 1, cols)
-        z_fine_expanded = np.expand_dims(z_fine, axis=2)  # Shape: (rows, fine_steps, 1)
+        layer_depths = z_fine
 
     # Compute mask using broadcasting (row-wise comparison)
-    mask = (z_fine_expanded < z_expanded) & ~np.isclose(z_fine_expanded, z_expanded, atol=1e-9)
+    layer_depths = layer_depths[:, :, None]
+    bounds = z[:, None, :]
+    mask = layer_depths < bounds
+    if grid_step == 'var':
+        mask &= ~np.isclose(layer_depths, bounds, atol=1e-9)
 
     # Sum along the depth dimension to count how many times z_fine falls below z
     ix = np.sum(mask, axis=2).astype(np.float64)  # Convert to float to retain NaN compatibility
@@ -1102,14 +1411,15 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
         z3 = np.arange(limits[1], limits[2], steps[2])
         gwl = np.concatenate([z1, z2, z3])  # Ensure exact z_min
 
-    Wsto_deep = np.stack([h_to_cellmoist_vectorized(pF_fine, g - z_mid_fine, dz_fine) + max(0.0, g) for g in gwl]).T
-
     if root:
+        gwl = _extend_root_gwl_grid(gwl, root_min_gwl)
         Wsto_deep = np.stack([h_to_cellmoist_vectorized(pF_fine, g - z_mid_fine, dz_fine) for g in gwl]).T
-        Wsto_deep = Wsto_deep/np.nansum(dz, axis=1)
+        Wsto_deep = Wsto_deep / np.nansum(dz, axis=1)[:, None]
         #GwlToWsto = interp1d(np.array(gwl), np.array(Wsto_deep), fill_value='extrapolate')
         GwlToWsto = [interp1d(gwl, wsto_row, kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
         return {'to_rootmoist': GwlToWsto}
+
+    Wsto_deep = np.stack([h_to_cellmoist_vectorized(pF_fine, g - z_mid_fine, dz_fine) + max(0.0, g) for g in gwl]).T
 
     Tr1 = np.stack([transmissivity_vectorized(dz, Ksat, g) * 86400. for g in gwl]).T
 
@@ -1117,7 +1427,16 @@ def gwl_Wsto_vectorized(z, pF, grid_step=-0.01, Ksat=None, root=False):
     WstoToGwl = [interp1d(wsto_row, gwl, kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
     GwlToWsto = [interp1d(gwl, wsto_row, kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
     GwlToC = [interp1d(gwl, np.gradient(wsto_row) / np.gradient(gwl), kind='linear', fill_value='extrapolate') for wsto_row in Wsto_deep]
-    GwlToTr = [interp1d(gwl, tr_row, kind='linear', fill_value='extrapolate') for tr_row in Tr1]
+    GwlToTr = []
+    for bottom, tr_row in zip(z_min, Tr1):
+        # An off-grid bottom is the exact start of saturated thickness.
+        idx = np.searchsorted(gwl[::-1], bottom)
+        if idx == len(gwl) or gwl[::-1][idx] != bottom:
+            tr_gwl = np.insert(gwl[::-1], idx, bottom)
+            tr_values = np.insert(tr_row[::-1], idx, tr_row[-1])
+        else:
+            tr_gwl, tr_values = gwl, tr_row
+        GwlToTr.append(interp1d(tr_gwl, tr_values, kind='linear', fill_value='extrapolate'))
     
     #plt.figure(1)
     #plt.plot(np.array(gwl), np.array(np.gradient(Wsto_deep[0])/np.gradient(gwl)), linestyle='--')
@@ -1201,7 +1520,7 @@ def transmissivity_vectorized(dz, Ksat, gwl):
 
     # Compute transmissivity of each layer
     Trans = Ksat * dz_sat  # Shape: (n_cells, n_layers)
-    
+
     #return np.nansum(Trans, axis=1)
     return np.maximum(np.nansum(Trans, axis=1), 1e-5 / 86400)
 
@@ -1261,29 +1580,29 @@ def wrc(pF, theta=None, psi=None, draw_pF=False):
         y = psi_theta(np.atleast_1d(psi))  # 'Psi-->Theta'
 
     # draws pf-curve
-    if draw_pF:
-        Ts = Ts[0]; Tr = Tr[0]; alpha = alfa[0]; n = n[0]  
-        xx = -np.logspace(-4, 5, 100)  # cm
-        yy = psi_theta(xx)
-
-        #  field capacity and wilting point
-        fc = psi_theta(-1.0)
-        wp = psi_theta(-150.0)
-
-        fig = plt.figure(99)
-        fig.suptitle('vanGenuchten-Mualem WRC', fontsize=16)
-        ttext = r'$\theta_s=$' + str(Ts) + r', $\theta_r=$' + str(Tr) +\
-                r', $\alpha=$' + str(alfa) + ',n=' + str(n)
-
-        plt.title(ttext, fontsize=14)
-        plt.semilogx(-xx, yy, 'g-')
-        plt.semilogx(1, fc, 'ro', 150, wp, 'ro')  # fc, wp
-        plt.text(1, 1.1*fc, 'FC'), plt.text(150, 1.2*wp, 'WP')
-        plt.ylabel(r'$\theta$  $(m^3m^{-3})$', fontsize=14)
-        plt.xlabel('$\psi$ $(m)$', fontsize=14)
-        plt.ylim(0.8*Tr, min(1, 1.1*Ts))
-
-        del xx, yy
-        y = None
+#    if draw_pF:
+#        Ts = Ts[0]; Tr = Tr[0]; alpha = alfa[0]; n = n[0]  
+#        xx = -np.logspace(-4, 5, 100)  # cm
+#        yy = psi_theta(xx)
+#
+#        #  field capacity and wilting point
+#        fc = psi_theta(-1.0)
+#        wp = psi_theta(-150.0)
+#
+#        fig = plt.figure(99)
+#        fig.suptitle('vanGenuchten-Mualem WRC', fontsize=16)
+#        ttext = r'$\theta_s=$' + str(Ts) + r', $\theta_r=$' + str(Tr) +\
+#                r', $\alpha=$' + str(alfa) + ',n=' + str(n)
+#
+#        plt.title(ttext, fontsize=14)
+#        plt.semilogx(-xx, yy, 'g-')
+#        plt.semilogx(1, fc, 'ro', 150, wp, 'ro')  # fc, wp
+#        plt.text(1, 1.1*fc, 'FC'), plt.text(150, 1.2*wp, 'WP')
+#        plt.ylabel(r'$\theta$  $(m^3m^{-3})$', fontsize=14)
+#        plt.xlabel('$\psi$ $(m)$', fontsize=14)
+#        plt.ylim(0.8*Tr, min(1, 1.1*Ts))
+#
+#        del xx, yy
+#        y = None
     
     return y

@@ -5,20 +5,67 @@ PARAMETERS
 """
 
 import pathlib
+import os
 import time
+from datetime import datetime
 
-reso = 20
-streams = 'channels'
-#streams = '5haStreams'
+reso = int(os.getenv('SPAFHY_RESOLUTION', '20'))
+if reso <= 0:
+    raise ValueError('SPAFHY_RESOLUTION must be a positive integer')
+streams = os.getenv('SPAFHY_STREAMS', 'channels')
+if not streams:
+    raise ValueError('SPAFHY_STREAMS must not be empty')
+results_run = os.getenv('SPAFHY_RESULTS_RUN', 'run_9_2026')
 
-def parameters(folder=''):
+
+def _resolve_results_folder():
+    results_root = pathlib.Path(os.getenv('SPAFHY_RESULTS_FOLDER', '/Users/jpnousu/Data/SpaFHy_RESULTS'))
+    return results_root / 'krycklan' / results_run / f'{streams}_{reso}m'
+
+
+def _constant_properties(properties):
+    def _properties():
+        return properties
+
+    return _properties
+
+def _configure_soil_overrides(soil_params=None):
+    """Optionally replace the default soil property functions in this module."""
+    global org_properties, root_properties, deep_properties
+
+    if soil_params is not None:
+        org_properties = _constant_properties(soil_params['org'])
+        root_properties = _constant_properties(soil_params['root'])
+        deep_properties = _constant_properties(soil_params['deep'])
+        return
+
+    try:
+        import parameters_krycklan_soil as _sp
+
+        if hasattr(_sp, 'org_properties'):
+            org_properties = _sp.org_properties
+        if hasattr(_sp, 'root_properties'):
+            root_properties = _sp.root_properties
+        if hasattr(_sp, 'deep_properties'):
+            deep_properties = _sp.deep_properties
+    except ImportError:
+        pass
+
+
+def parameters(folder='', soil_params=None):
+    _configure_soil_overrides(soil_params)
 
     pgen = {'description': 'final_run',  # description written in result file
             'simtype': '2D', # 1D, TOP, 2D,
-            'start_date': '2013-01-01',  # '2011-01-01', for tests: '2020-01-01'
-            'end_date': '2018-12-31', # 2023-12-31,
-            #'spinup_file': r'F:\SpaFHy_2D_2021/testcase_input_202304051037_spinup.nc',
-            'spinup_end': '2014-09-01',  # '2015-09-01', for tests: '2020-09-01' results after this are saved in result file
+            #'start_date': '2013-01-01', # FULL RUN
+            #'end_date': '2024-01-01', # FULL RUN
+            #'spinup_end': '2014-08-31',  # FULL RUN
+            'start_date': '2005-01-01', # FULL RUN NEW PERIOD 15 WY
+            'end_date': '2023-12-31', # FULL RUN NEW
+            'spinup_end': '2008-08-31',  # FULL RUN NEW
+            #'start_date': '2004-01-01', # CALIBRATION PERIOD 3 WY
+            #'end_date': '2008-08-31', # CALIBRATION
+            #'spinup_end': '2005-08-31',  # CALIBRATION
             'dt': 86400.0,
             'spatial_cpy': True,  # if False uses parameters from cpy['state']
             # else needs cf.dat, hc.dat, LAI_decid.dat, LAI_spruce.dat, LAI_pine.dat, (cmask.dat)
@@ -26,7 +73,18 @@ def parameters(folder=''):
             'spatial_deep': True,
             'org_drain': True, # organic layer drainage True/False
             'overland_flow': True, # use BucketOLFGrid (overland flow routing) True/False
+            'explicit_rootzone': False, # if False, BucketGrid/BucketOLFGrid simulate only the organic
+                                        # layer; transpiration and infiltration are handled by
+                                        # SoilGrid_2Dflow instead. Requires simtype == '2D'.
             'ditch_boundary': 'Cauchy',  # ditch boundary condition: 'Cauchy' (flux) or 'Dirichlet' (constant head)
+            'transmissivity_mean': 'harmonic', # interface transmissivity averaging: 'harmonic' or 'geometric'
+            # SoilGrid_2Dflow adaptive sub-stepping / Picard iteration tuning (defaults
+            # match soilprofile2D.py; tune per-catchment/resolution if convergence warnings appear)
+            'max_substep_halvings': 6,  # max sub-step halvings before accepting a non-converged result
+            'min_substep_dt': 0.01171875,  # absolute floor on sub-step size [d] (16.875 min)
+            'early_exit_iter': 20,  # Picard iterations before bailing to try a smaller sub-step
+            'maxiter': 100,  # Picard iterations allowed once no smaller sub-step is possible
+            'picard_relax': 0.7,  # <1 damps oscillatory non-convergence (e.g. 0.6-0.8); 1.0 = no damping
             'topmodel': True,
             # else needs soil_id.dat, stream_depth.dat
             'spatial_forcing': False,  # if False uses forcing from forcing file with pgen['forcing_id'] and cpy['loc']
@@ -35,11 +93,11 @@ def parameters(folder=''):
             'gis_folder': str(pathlib.Path(folder+f'/gis/{reso}m')),
             'forcing_file': str(pathlib.Path(folder+r'/forcing/FORCING.csv')),
             'forcing_id': 0,  # used if spatial_forcing == False
-            'ncf_file': time.strftime('%Y%m%d%H%M') + r'.nc',  # timestamp to result file name to avoid saving problem when running repeatedly
+            'ncf_file': datetime.now().strftime('%Y%m%d%H%M%S%f') + r'.nc',  # timestamp to result file name to avoid saving problem when running repeatedly
             'cmask' : 'catchment_mask.asc',
             'mask': None, # 'cmask/streams', 'cmask', 'streams', None
             #'results_folder': r'/scratch/project_2000908/nousu/SpaFHy_RESULTS',
-            'results_folder': str(pathlib.Path(folder+f'/results/simulations_10_7_2026/{streams}_{reso}m')),
+            'results_folder': str(_resolve_results_folder()),
             'save_interval': 366, # interval for writing results to file (decreases need for memory during computation)
             'variables':[ # list of output variables (rows can be commented away if not all variables are of interest)
                     #['parameters_lai_conif', 'leaf area index of conifers [m2 m-2]'],
@@ -110,7 +168,7 @@ def parameters(folder=''):
                     #['canopy_leaf_area_index', 'canopy leaf area index [m2 m-2]'],
                     #['canopy_degree_day_sum', 'sum of degree days [degC]'],
                     #['canopy_fLAI', 'state of LAI'],
-                    #['canopy_water_storage', 'canopy intercepted water storage [mm d-1]'],
+                    ['canopy_water_storage', 'canopy intercepted water storage [mm d-1]'],
                     #['canopy_snowfall', 'canopy snowfall'],
                     ['top_baseflow', 'topmodel baseflow [mm d-1]'],
                     ['top_water_closure', 'topmodel water balance error [mm d-1]'],
@@ -221,12 +279,12 @@ def parameters(folder=''):
             'org_poros': 0.448, # porosity (-)
             'org_fc': 0.33, # field capacity (-)
             'org_rw': 0.15, # critical vol. moisture content (-) for decreasing phase in Ef
-            'org_ksat': 1E-04, # root zone hydraulic conductivity
+            'org_ksat': 1E-04, # org zone hydraulic conductivity
             'org_beta': 6.0, # 
             'maxpond': 0.0, # max ponding depth (m)
             # rootzone layer
             'root_id': 'soil_grouped.asc', # uniform (float) OR path to grid in gispath (str)     
-            'root_depth': 0.3, # depth of rootzone layer (m)
+            'root_depth': 0.3, #0.3, # depth of rootzone layer (m)
             'root_sat': 0.6, # saturation ratio (-)
             'root_fc': 0.33, # field capacity
             'root_poros': 0.448, #  porosity
@@ -359,429 +417,6 @@ def deep_properties():
     }
     return deepp
 
-def deep_properties_full():
-    """
-    Properties of soil profiles generated from exponential conductivity parameters.
-    Note z is elevation of lower boundary of layer (soil surface at 0.0).
-    """
-    deepp = {
-        'Postglacial_sand': {
-            'deep_id': 1,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-        'Glaciofluvial_sediment': {
-            'deep_id': 2,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-        'Peat': {
-            'deep_id': 3,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.8193, 0.7614, 0.714, 0.6752, 0.6435, 0.6175, 0.5962, 0.5787, 0.5645, 0.5528, 0.5354, 0.5237, 0.5159, 0.5107, 0.5071, 0.5026, 0.501, 0.5004, 0.5001, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
-                'ThetaR': [0.196] * 25,
-                'alpha': [0.072] * 25,
-                'n': [1.255] * 25,
-            },
-            'deep_ksat': [6.7E-05, 4.49E-05, 3.01E-05, 2.02E-05, 1.35E-05, 9.08E-06, 6.09E-06, 4.09E-06, 2.74E-06, 1.84E-06, 8.33E-07, 3.8E-07, 1.76E-07, 8.47E-08, 4.35E-08, 1.45E-08, 1.06E-08, 1.01E-08, 1E-08, 1E-08, 1E-08, 1E-08, 1E-08, 1E-08, 1E-08],
-            'stream_ksat': 6.7E-05,
-        },
-        'Postglacial_sand_gravel': {
-            'deep_id': 4,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-        'Clay_silt': {
-            'deep_id': 5,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.5927, 0.5857, 0.5791, 0.5728, 0.5668, 0.5611, 0.5557, 0.5505, 0.5456, 0.541, 0.5323, 0.5245, 0.5174, 0.511, 0.5052, 0.493, 0.4835, 0.4761, 0.4703, 0.4623, 0.4575, 0.4545, 0.4527, 0.4517, 0.451],
-                'ThetaR': [0.07] * 25,
-                'alpha': [0.018] * 25,
-                'n': [1.16] * 25,
-            },
-            'deep_ksat': [9.06E-07, 8.21E-07, 7.43E-07, 6.74E-07, 6.1E-07, 5.53E-07, 5.02E-07, 4.55E-07, 4.13E-07, 3.74E-07, 3.08E-07, 2.54E-07, 2.1E-07, 1.74E-07, 1.44E-07, 9.13E-08, 5.93E-08, 3.99E-08, 2.81E-08, 1.67E-08, 1.25E-08, 1.09E-08, 1.03E-08, 1.01E-08, 1E-08],
-            'stream_ksat': 9.06E-07,
-        },
-        'Washed_sediment_gravel_boulders': {
-            'deep_id': 6,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-        'Water': {
-            'deep_id': 7,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4237, 0.4176, 0.4119, 0.4064, 0.4012, 0.3963, 0.3916, 0.3871, 0.3829, 0.3788, 0.3713, 0.3646, 0.3584, 0.3529, 0.3478, 0.3372, 0.329, 0.3226, 0.3176, 0.3107, 0.3065, 0.3039, 0.3024, 0.3014, 0.3009],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [9.06E-07, 8.21E-07, 7.43E-07, 6.74E-07, 6.1E-07, 5.53E-07, 5.02E-07, 4.55E-07, 4.13E-07, 3.74E-07, 3.08E-07, 2.54E-07, 2.1E-07, 1.74E-07, 1.44E-07, 9.13E-08, 5.93E-08, 3.99E-08, 2.81E-08, 1.67E-08, 1.25E-08, 1.09E-08, 1.03E-08, 1.01E-08, 1E-08],
-            'stream_ksat': 9.06E-07,
-        },
-        'Moraine': {
-            'deep_id': 8,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.3824, 0.35, 0.3222, 0.2982, 0.2775, 0.2598, 0.2445, 0.2313, 0.22, 0.2102, 0.1946, 0.1831, 0.1745, 0.1681, 0.1634, 0.1563, 0.153, 0.1514, 0.1507, 0.1501, 0.15, 0.15, 0.15, 0.15, 0.15],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [9.05E-05, 8.19E-05, 7.41E-05, 6.7E-05, 6.07E-05, 5.49E-05, 4.97E-05, 4.49E-05, 4.07E-05, 3.68E-05, 3.01E-05, 2.47E-05, 2.02E-05, 1.65E-05, 1.35E-05, 8.22E-06, 4.99E-06, 3.03E-06, 1.84E-06, 6.84E-07, 2.58E-07, 1.01E-07, 4.35E-08, 2.23E-08, 1.45E-08],
-            'stream_ksat': 9.05E-05,
-        },
-        'Fill': {
-            'deep_id': 9,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-        'Bedrock': {
-            'deep_id': 10,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.3702, 0.3212, 0.2811, 0.2483, 0.2214, 0.1994, 0.1814, 0.1666, 0.1545, 0.1447, 0.1299, 0.1201, 0.1135, 0.109, 0.106, 0.1022, 0.1008, 0.1003, 0.1001, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.41E-07, 5.49E-07, 4.07E-07, 3.02E-07, 2.24E-07, 1.66E-07, 1.23E-07, 9.16E-08, 6.81E-08, 5.07E-08, 2.83E-08, 1.6E-08, 9.22E-09, 5.51E-09, 3.48E-09, 1.55E-09, 1.12E-09, 1.03E-09, 1.01E-09, 1E-09, 1E-09, 1E-09, 1E-09, 1E-09, 1E-09],
-            'stream_ksat': 7.41E-07,
-        },
-        'Fluvial_sediment_sand': {
-            'deep_id': 11,
-            'deep_z': [-0.1, -0.2, -0.3, -0.4, -0.5, -0.6, -0.7, -0.8, -0.9, -1.0, -1.2, -1.4, -1.6, -1.8, -2.0, -2.5, -3.0, -3.5, -4.0, -5.0, -6.0, -7.0, -8.0, -9.0, -10.0],
-            'pF': {
-                'ThetaS': [0.4038, 0.3892, 0.3759, 0.364, 0.3531, 0.3433, 0.3344, 0.3264, 0.3191, 0.3125, 0.3012, 0.2919, 0.2843, 0.2781, 0.273, 0.264, 0.2585, 0.2551, 0.2531, 0.2511, 0.2504, 0.2502, 0.2501, 0.25, 0.25],
-                'ThetaR': [0.05] * 25,
-                'alpha': [0.024] * 25,
-                'n': [1.2] * 25,
-            },
-            'deep_ksat': [7.67E-05, 5.94E-05, 4.66E-05, 3.71E-05, 3.01E-05, 2.49E-05, 2.1E-05, 1.82E-05, 1.6E-05, 1.45E-05, 1.25E-05, 1.13E-05, 1.07E-05, 1.04E-05, 1.02E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05, 1E-05],
-            'stream_ksat': 7.67E-05,
-        },
-    }
-    return deepp
-
-def deep_properties_bu(): # this is meant to be run with soildepth.asc
-    """
-    Properties of soil profiles.
-    Note z is elevation of lower boundary of layer (soil surface at 0.0),
-    e.g. z = [-0.05, -0.15] means first layer thickness is 5 cm and second 10 cm.
-    """
-    deepp = {
-        'Postglacial_sand': { # Postglacial sand: Sterte et al. 2018
-            'deep_id': 1,
-            'deep_z': [-1.2, -2.0, -3.8, -5.0, -10.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            #'deep_ksat': [1E-07, 3E-5, 3E-5, 1E-8, 3E-5], # Sterte et al. 2018 
-            'deep_ksat': [1E-4, 1E-4, 1E-4, 1E-4, 1E-4], # Glacial deposit: Sterte et al. 2018
-            'stream_ksat': 1E-04,
-        },
-        'Glaciofluvial_sediment': { # Glacial deposit: Sterte et al. 2018
-            'deep_id': 2,
-            'deep_z': [-1.0, -2.0, -3.0, -5.0, -10.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            #'deep_ksat': [5E-06, 3E-06, 2E-06, 1E-06, 1E-06],
-            'deep_ksat': [1E-4, 1E-4, 1E-4, 1E-4, 1E-4], # Sterte et al. 2018
-            #'deep_ksat': [1E-06, 1E-6, 1E-6, 1E-8, 1E-6],
-            'stream_ksat': 1E-04,
-        },
-        'Peat': { # Peat: Sterte et al. 2018
-            'deep_id': 3,
-            #'deep_z': [-1.0, -2.0, -5.0, -7.0, -8.0],
-            'deep_z': [-1.0, -2.0, -3.0, -4.0, -5.0],
-            'pF': {
-                'ThetaS': [0.89] * 5,
-                'ThetaR': [0.196] * 5,
-                'alpha': [0.072] * 5,
-                'n': [1.255] * 5
-            },
-            'deep_ksat': [1E-5, 2E-6, 1E-6, 1E-9, 1E-6],
-            'stream_ksat': 1E-05,
-        },
-        'Postglacial_sand_gravel': { # Sandy sediment: Sterte et al. 2018
-            'deep_id': 4,
-            'deep_z': [-0.4, -0.8, -2.0, -3.0, -5.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            'deep_ksat': [3E-5, 3E-5, 1E-8, 1E-8, 1E-6],
-            'stream_ksat': 3E-05,
-        },
-        'Clay_silt': { # Silt/Clay: Sterte et al. 2018
-            'deep_id': 5,
-            'deep_z': [-1.0, -2.0, -2.5, -5.0, -10.0],
-            'pF': {
-                'ThetaS': [0.6] * 5,
-                'ThetaR': [0.07] * 5,
-                'alpha': [0.018] * 5,
-                'n': [1.16] * 5
-            },
-            'deep_ksat': [1E-08, 1E-8, 1E-8, 1E-8, 1E-6],
-            'stream_ksat': 1E-08,
-        },
-        'Washed_sediment_gravel_boulders': { # Till: Sterte et al. 2018
-            'deep_id': 6,
-            'deep_z': [-0.5, -1.0, -1.5, -2.5, -5.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            #'deep_ksat': [1E-5, 2E-6, 2E-7, 2E-7, 1E-7],
-            'deep_ksat': [1E-5, 1E-5, 1E-6, 1E-6, 1E-6], # Sterte
-            'stream_ksat': 1E-05,
-        },
-        'Water': { # Clay under lakes: Sterte et al. 2018
-            'deep_id': 7,
-            'deep_z': [-1.0, -2.0, -3.0, -4.0, -5.0],
-            'pF': {
-                'ThetaS': [0.43] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            'deep_ksat': [1E-4, 1E-4, 1E-4, 1E-4, 1E-4], # Glacial deposit: Sterte et al. 2018
-            'stream_ksat': 1E-04,
-        },
-        'Moraine': { # Till: Sterte et al. 2018
-            'deep_id': 8,
-            'deep_z': [-0.5, -1.0, -1.5, -2.5, -5.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            #'deep_ksat': [1E-5, 1E-6, 1E-6, 1E-6, 2E-6], # test
-            'deep_ksat': [5E-5, 5E-5, 1E-5, 5E-6, 1E-6], # 
-            'stream_ksat': 5E-05,
-        },
-        'Fill': { # Till: Sterte et al. 2018
-            'deep_id': 9,
-            'deep_z': [-0.5, -1.0, -1.5, -2.5, -5.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            'deep_ksat': [1E-06, 1E-6, 1E-6, 1E-6, 1E-6],
-            'stream_ksat': 1E-06,
-        },
-        'Bedrock': { # Bedrock: Sterte et al. 2018
-            'deep_id': 10,
-            'deep_z': [-1.0, -2.0, -3.0, -4.0, -5.0],
-            'pF': {
-                'ThetaS': [0.43] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            'deep_ksat': [1E-06] * 5,
-            'stream_ksat': 1E-06,
-        },
-        'Fluvial_sediment_sand': { # Sandy sediments: Sterte et al. 2018
-            'deep_id': 11,
-            'deep_z': [-0.4, -0.8, -2.0, -3.0, -10.0],
-            'pF': {
-                'ThetaS': [0.41] * 5,
-                'ThetaR': [0.05] * 5,
-                'alpha': [0.024] * 5,
-                'n': [1.2] * 5
-            },
-            'deep_ksat': [3E-5, 3E-5, 1E-8, 1E-8, 1E-7],
-            #'deep_ksat': [1E-07, 3E-5, 3E-5, 1E-8, 3E-5],
-            'stream_ksat': 3E-05,
-        }
-    }
-    return deepp
-
-'''
-def deep_properties():
-    """
-    Properties of soil profiles.
-    Note z is elevation of lower boundary of layer (soil surface at 0.0),
-    e.g. z = [-0.05, -0.15] means first layer thickness is 5 cm and second 10 cm.
-    """
-    deepp = {
-        'Postglacial_sand': { # Postglacial sand: Sterte et al. 2018
-            'deep_id': 1,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-5],
-        },
-        'Glaciofluvial_sediment': { # Glacial deposit: Sterte et al. 2018
-            'deep_id': 2,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-05],
-        },
-        'Peat': { # Peat: Sterte et al. 2018
-            'deep_id': 3,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.89],
-                'ThetaR': [0.196],
-                'alpha': [0.072],
-                'n': [1.255]
-            },
-            'deep_ksat': [1E-5],
-        },
-        'Postglacial_sand_gravel': { # Sandy sediment: Sterte et al. 2018 
-            'deep_id': 4,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-5],
-        },
-        'Clay_silt': { # Silt/Clay: Sterte et al. 2018 
-            'deep_id': 5,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.6],
-                'ThetaR': [0.07],
-                'alpha': [0.018],
-                'n': [1.16]
-            },
-            'deep_ksat': [1E-05],
-        },
-        'Washed_sediment_gravel_boulders': { # Till: Sterte et al. 2018 
-            'deep_id': 6,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-05],
-        },
-        'Water': { # Clay under lakes: Sterte et al. 2018 
-            'deep_id': 7,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.43],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-05],
-        },
-        'Moraine': { # Till: Sterte et al. 2018 
-            'deep_id': 8,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-5],
-        },
-        'Fill': { # Till: Sterte et al. 2018 
-            'deep_id': 9,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-5],
-        },
-        'Bedrock': { # Bedrock: Sterte et al. 2018 
-            'deep_id': 10,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.43],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-05],
-        },
-        'Fluvial_sediment_sand': { # Sandy sediments: Sterte et al. 2018 
-            'deep_id': 11,
-            'deep_z': [-15.0],
-            'pF': {
-                'ThetaS': [0.41],
-                'ThetaR': [0.05],
-                'alpha': [0.024],
-                'n': [1.2]
-            },
-            'deep_ksat': [1E-5],
-        }
-    }
-    return deepp
-'''
-
 def root_properties():
     """
     swedish_soilmap_root
@@ -806,7 +441,7 @@ def root_properties():
                  'root_poros': 0.89,
                  'root_fc': 0.54, # Leppä et al. Spaghnum -10 kPa (-1m)
                  'root_wp': 0.22, # Leppä et al. Spaghnum -1500 kPa (-150m)
-                 'root_alpha': 0.4, # per kPa
+                 'root_alpha': 0.4, # kPa-1
                  'root_beta': 4.0,                 
                  'root_n': 1.46,
                  'root_wr': 0.178,
@@ -846,146 +481,6 @@ def root_properties():
                  'root_n': 1.24,
                  'root_wr': 0.0,
                  'root_ksat': 5e-5,
-                 },
-            }
-
-    return rootp
-    
-def root_properties_full():
-    """
-    swedish_soilmap_root
-    """
-    rootp = {
-            'Postglacial_sand': # C4
-                {
-                 'root_id': 1,
-                 'root_poros': 0.53,
-                 'root_fc': 0.22, #0.24,
-                 'root_wp': 0.06, #0.08,
-                 'root_alpha': 0.37,
-                 'root_beta': 4.0,                 
-                 'root_n': 1.24,
-                 'root_wr': 0.0,
-                 'root_ksat': 5e-5,
-                 },
-            'Glaciofluvial_sediment': #  CoarseText
-                {
-                 'root_id': 2,
-                 'root_poros': 0.41,
-                 'root_fc': 0.21,
-                 'root_wp': 0.10, 
-                 'root_alpha': 0.024, # UNIT????
-                 'root_beta': 3.1,                    
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 'root_ksat': 1e-4,
-                 },        
-            'Peat':
-                {
-                 'root_id': 3,
-                 'root_poros': 0.89,
-                 'root_fc': 0.54, # Leppä et al. Spaghnum -10 kPa (-1m)
-                 'root_wp': 0.22, # Leppä et al. Spaghnum -1500 kPa (-150m)
-                 'root_alpha': 0.4, # per kPa
-                 'root_beta': 4.0,                 
-                 'root_n': 1.46,
-                 'root_wr': 0.178,
-                 'root_ksat': 1e-5,
-                 },
-            'Postglacial_sand_gravel': #  CoarseText
-                {'root_id': 4,
-                 'root_poros': 0.41,
-                 'root_fc': 0.21,
-                 'root_wp': 0.10, 
-                 'root_alpha': 0.024, # UNIT????
-                 'root_beta': 3.1,                    
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 'root_ksat': 1e-4, 
-                 },
-            'Clay_silt': #  C3
-                {'root_id': 5,
-                 'root_poros': 0.55,
-                 'root_fc': 0.26,
-                 'root_wp': 0.09,
-                 'root_alpha': 0.448,
-                 'root_beta': 4.0,                    
-                 'root_n': 1.20,
-                 'root_wr': 0.0,
-                 'root_ksat': 1e-5,
-                },
-            'Washed_sediment_gravel_boulders': # CoarseText
-                {
-                 'root_id': 6,
-                 'root_poros': 0.41,
-                 'root_fc': 0.21,
-                 'root_wp': 0.10, 
-                 'root_alpha': 0.024, # UNIT????
-                 'root_beta': 3.1,                    
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 'root_ksat': 1e-4, 
-                 },
-            'Water': # MediumText
-                {
-                 'root_id': 7,
-                 'root_poros': 0.43,
-                 'root_fc': 0.33,
-                 'root_wp': 0.13,
-                 'root_ksat': 1e-05,
-                 'root_beta': 4.7,
-                 'root_alpha': 0.024, # UNIT?
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 },        
-            'Moraine': # C5
-                {
-                 'root_id': 8,
-                 'root_poros': 0.41,
-                 'root_fc': 0.14,
-                 'root_wp': 0.04,
-                 'root_alpha': 0.38,
-                 'root_beta': 4.0,                 
-                 'root_n': 1.42,
-                 'root_wr': 0.03,
-                 'root_ksat': 1e-4,
-                 },
-            'Fill':  # MediumText
-                {
-                 'root_id': 9,
-                 'root_poros': 0.43,
-                 'root_fc': 0.33,
-                 'root_wp': 0.13,
-                 'root_ksat': 1e-05,
-                 'root_beta': 4.7,
-                 'root_alpha': 0.024, # UNIT?
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 },
-            'Bedrock': # 
-                {
-                 'root_id': 10,
-                 'root_poros': 0.43,
-                 'root_fc': 0.33,
-                 'root_wp': 0.13,
-                 'root_ksat': 1e-05,
-                 'root_beta': 4.7,
-                 'root_alpha': 0.024, # UNIT?
-                 'root_n': 1.2,
-                 'root_wr': 0.05,
-                 #'root_depth': 0.10, # !! CHECK IF WORKS STRAIGHT
-                 },
-            'Fluvial_sedimend_sand': # C1
-                {
-                 'root_id': 11,
-                 'root_poros': 0.58,
-                 'root_fc': 0.30, # 0.34,
-                 'root_wp': 0.13, # 0.11,
-                 'root_alpha': 0.406,
-                 'root_beta': 4.0,                    
-                 'root_n': 1.17,
-                 'root_wr': 0.0,
-                 'root_ksat': 1e-6, #1e-06,
                  },
             }
 
@@ -1043,112 +538,3 @@ def org_properties():
             },
         }
     return orgp
-
-def org_properties_full():
-    """
-    swedish_soilmap
-    """
-    orgp = {
-        'Postglacial_sand':{
-            'org_id': 1,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Glaciofluvial_sediment':{
-            'org_id': 2,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Peat':{
-            'org_id': 3,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.65,
-            'org_rw': 0.3,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Postglacial_sand_gravel':{
-            'org_id': 4,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Clay_silt':{
-            'org_id': 5,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Washed_sediment_gravel_boulders':{
-            'org_id': 6,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Water':{
-            'org_id': 7,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },        
-        'Moraine':{
-            'org_id': 8,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Fill':{
-            'org_id': 9,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Bedrock':{
-            'org_id': 10,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        'Fluvial_sedimend_sand':{
-            'org_id': 11,
-            'org_depth': 0.05,
-            'org_poros': 0.9,
-            'org_fc': 0.3,
-            'org_rw': 0.2,
-            'org_ksat': 1E-03,
-            'org_beta': 6.0
-            },
-        }
-    return orgp
-
-
