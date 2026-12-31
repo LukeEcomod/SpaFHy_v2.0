@@ -134,6 +134,9 @@ with patch('multiprocessing.Pool', FakePool), \\
 
 class KrycklanBatchTest(unittest.TestCase):
     def setUp(self):
+        missing = [script for script in SCRIPT_NAMES if not (ROOT / script).is_file()]
+        if missing:
+            self.skipTest(f"Roihu launchers not installed: {', '.join(missing)}")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)

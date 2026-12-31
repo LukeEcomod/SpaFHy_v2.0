@@ -155,7 +155,10 @@ class StitchKrycklanTest(unittest.TestCase):
         self.assertEqual(args.end_date.isoformat(), '2015-09-01')
 
     def test_slurm_array_passes_task_and_user_arguments(self):
-        shutil.copy(ROOT / 'stitch_krycklan.slurm.sh', self.root)
+        script = ROOT / 'stitch_krycklan.slurm.sh'
+        if not script.is_file():
+            self.skipTest(f'Roihu launcher not installed: {script.name}')
+        shutil.copy(script, self.root)
         binary = self.root / 'bin'
         binary.mkdir()
         fake_python = binary / 'python'

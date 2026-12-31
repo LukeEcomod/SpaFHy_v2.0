@@ -11,8 +11,10 @@ runs the catchments in one group for one configuration.
 
 ## 1. Prepare the Roihu working directory
 
-Transfer the current repository files to Roihu, including the Python files and
-all five batch/submission scripts:
+Transfer the current Python files to Roihu. Use the current Roihu copies of
+the five batch/submission scripts below; Git no longer tracks them. Back up
+the Roihu scripts outside the checkout before updating an existing clone,
+then restore them to the working directory if the update removes them.
 
 - `submit_parallel_krycklan.sh`
 - `run_parallel_krycklan.slurm.sh`
@@ -183,8 +185,9 @@ catchment and output options.
 
 After the simulation jobs have **completed successfully**, the stitching
 array combines the subcatchment NetCDF files into one file per configuration.
-Transfer `stitch_krycklan.py`, `stitch_krycklan.slurm.sh` and the current
-`iotools.py` to Roihu. From the repository directory:
+Transfer `stitch_krycklan.py` and the current `iotools.py` to Roihu. Use the
+Roihu copy of `stitch_krycklan.slurm.sh`, which is also untracked. Include it
+in the backup before updating an existing clone. From the repository directory:
 
 ```bash
 mkdir -p logs
