@@ -495,8 +495,8 @@ class SoilGrid_2Dflow(object):
             if not converged:
                 reason = (f'reached the {self.min_substep_dt:.5f} d minimum sub-step'
                           if floor_reached else f'after {self.max_substep_halvings} halvings')
-                #print(f'  WARNING: sub-step dt={dt_sub:.5f} d (depth {depth}) did not converge '
-                #      f'{reason} within {iter_budget} iterations; accepting last iterate')
+                print(f'  WARNING: sub-step dt={dt_sub:.5f} d (depth {depth}) did not converge '
+                      f'{reason} within {iter_budget} iterations; accepting last iterate')
                 n_cells, deep_id_counts = self._last_non_conv_summary
                 #print(f'  Non-converged cells: {n_cells}')
                 if deep_id_counts is not None:
