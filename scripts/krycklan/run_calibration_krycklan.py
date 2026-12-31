@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 from scripts.preprocessing.create_soil_params import create_soil_params
 from pathlib import Path
-from spafhy.model_driver import parallel_driver
+from spafhy.model_driver import driver
 from scripts.krycklan.read_runoff import read_runoff, kge, rmse, mbe, extract_discharge_results_2D
 import matplotlib.pyplot as plt
 from dotenv import load_dotenv
@@ -69,22 +69,23 @@ if __name__ == '__main__':
         const_surf_values = {soil_type: depth}
         max_depth_values = {soil_type: maxd}
 
-        # Write soil parameters and run the model
         print(f"\nRunning simulation {i}/{len(combinations)}")
-        #create_soil_params(kmax_values, f_values, const_surf_values, max_depth_values, write=True, verbose=False)
-        create_soil_params(
+        trial_soil = create_soil_params(
             kmax_values=kmax_values,
             kmin_values=kmin_values,
             f_values=f_values,
             const_surf_values=const_surf_values,
             max_depth_values=max_depth_values,
-            write=True,
+            write=False,
             verbose=False,
         )
-        outputfile = parallel_driver(catchment='krycklan', catchment_no=catchment_no, create_ncf=True, create_spinup=False, output=True, folder=folder)
+        outputfile = driver(
+            catchment='krycklan', catchment_no=catchment_no,
+            create_ncf=True, create_spinup=False, output=True, folder=folder, psoil=trial_soil,
+        )
 
         # Read simulated discharge and combine with observations
-        surface_runoff, netflow_to_ditch, netflow_to_lake = extract_discharge_results_2D(outputfile[0])
+        surface_runoff, netflow_to_ditch, netflow_to_lake = extract_discharge_results_2D(outputfile)
         q_sim_tot = surface_runoff + netflow_to_ditch + netflow_to_lake
         q_sim_sbrf = netflow_to_ditch + netflow_to_lake
         q_df = pd.concat({'q_obs': q_obs['Q'], 
@@ -100,7 +101,7 @@ if __name__ == '__main__':
         mbe_val_sbsrf  = mbe(q_df['q_obs'],  q_df['q_sim_sbsrf'])
 
         # Save parameters and runoff comparison next to the output file
-        out_dir = Path(outputfile[0]).parent
+        out_dir = Path(outputfile).parent
         params = {}
         for st, val in kmax_values.items():
             params[f'kmax_{st}'] = val

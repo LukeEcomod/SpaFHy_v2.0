@@ -1,11 +1,14 @@
+import itertools
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,6 +134,45 @@ with patch('multiprocessing.Pool', FakePool), \\
                     )
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn('RUNOFF_DATA is not set', result.stderr)
+
+
+class KrycklanCalibrationTest(unittest.TestCase):
+    def test_distinct_trials_reach_krycklan_parameter_loader(self):
+        import pandas as pd
+        from scripts.preprocessing.create_soil_params import create_soil_params
+        from spafhy.parameters import parameters_krycklan
+
+        cases = [(0.01, 1e-9, 20.0, 0.3, 15.0), (0.001, 1e-9, 6.0, 0.3, 15.0)]
+        runoff = pd.Series(range(1, 13), index=pd.date_range('2006-01-01', periods=12))
+        profiles = []
+
+        def generate(**kwargs):
+            return create_soil_params(**{**kwargs, 'write': False, 'plot': False})
+
+        def run_trial(**kwargs):
+            self.assertTrue(kwargs['create_ncf'])
+            parameters_krycklan.parameters(kwargs['folder'], soil_params=kwargs['psoil'])
+            profiles.append(parameters_krycklan.deep_properties()['Till']['deep_ksat'][0])
+            trial = Path(directory) / f'trial-{len(profiles)}'
+            trial.mkdir()
+            return str(trial / 'result.nc')
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.dict(os.environ, PROJECT_FOLDER=directory), \
+                patch.object(parameters_krycklan, 'deep_properties'), \
+                patch.object(parameters_krycklan, 'org_properties'), \
+                patch.object(parameters_krycklan, 'root_properties'), \
+                patch.object(itertools, 'product', return_value=cases), \
+                patch('scripts.preprocessing.create_soil_params.create_soil_params', side_effect=generate) as generator, \
+                patch('spafhy.model_driver.driver', side_effect=run_trial), \
+                patch('scripts.krycklan.read_runoff.read_runoff', return_value={'Q': runoff}), \
+                patch('scripts.krycklan.read_runoff.extract_discharge_results_2D', return_value=(runoff, runoff, runoff)), \
+                patch('matplotlib.figure.Figure.savefig'):
+            runpy.run_module('scripts.krycklan.run_calibration_krycklan', run_name='__main__')
+            self.assertEqual(profiles, [case[0] for case in cases])
+            self.assertEqual([call.kwargs['write'] for call in generator.call_args_list], [False, False, True])
+            for index in (1, 2):
+                self.assertTrue((Path(directory) / f'trial-{index}' / 'runoff.txt').is_file())
 
 
 class KrycklanBatchTest(unittest.TestCase):

@@ -195,6 +195,14 @@ Set `PROJECT_FOLDER` and, if needed, `SPAFHY_RESULTS_FOLDER` for the local
 environment as well. The Python entry point accepts `--help` for the available
 catchment and output options.
 
+## Standalone calibration
+
+Run `python -m scripts.krycklan.run_calibration_krycklan` for the
+single-catchment parameter sweep. Each trial passes its soil parameters
+directly to the model. Only the best total-runoff parameter set is exported
+to a Python file at the repository root after evaluation; it does not
+replace the packaged defaults.
+
 ## Stitching subcatchment results
 
 After the simulation jobs have **completed successfully**, the stitching
