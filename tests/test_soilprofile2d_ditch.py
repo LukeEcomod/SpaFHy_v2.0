@@ -3,8 +3,8 @@ from unittest import mock
 
 import numpy as np
 
-import soilprofile2D
-from soilprofile2D import SoilGrid_2Dflow
+from spafhy import soilprofile2D
+from spafhy.soilprofile2D import SoilGrid_2Dflow
 
 
 def storage(gwl):

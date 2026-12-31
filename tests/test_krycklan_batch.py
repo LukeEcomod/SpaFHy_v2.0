@@ -9,6 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SLURM_DIR = Path('scripts/krycklan/slurm')
 SIZES = {
     'small': ('1 2 3 4 5 6 7', 7),
     'medium': ('8 9 12 13 20 21', 6),
@@ -33,7 +34,7 @@ class KrycklanParametersTest(unittest.TestCase):
             env['SPAFHY_STREAMS'] = streams
         code = """
 import json
-import parameters_krycklan as p
+from spafhy.parameters import parameters_krycklan as p
 g, _, b, d = p.parameters('/project/krycklan')
 print(json.dumps([p.reso, p.streams, g['gis_folder'], g['results_folder'],
                   b['streams'], d['streams'], d['stream_distance'],
@@ -94,8 +95,8 @@ class FakePool:
 
 with patch('multiprocessing.Pool', FakePool), \\
      patch('dotenv.load_dotenv'), \\
-     patch('read_runoff.read_runoff', return_value={'Q': None}) as read_runoff:
-    runpy.run_path('run_glue_krycklan.py', run_name='__main__')
+     patch('scripts.krycklan.read_runoff.read_runoff', return_value={'Q': None}) as read_runoff:
+    runpy.run_module('scripts.krycklan.run_glue_krycklan', run_name='__main__')
     read_runoff.assert_called_once_with(2, '/discharge data')
 """
         with tempfile.TemporaryDirectory() as results_dir:
@@ -134,14 +135,16 @@ with patch('multiprocessing.Pool', FakePool), \\
 
 class KrycklanBatchTest(unittest.TestCase):
     def setUp(self):
-        missing = [script for script in SCRIPT_NAMES if not (ROOT / script).is_file()]
+        missing = [script for script in SCRIPT_NAMES if not (ROOT / SLURM_DIR / script).is_file()]
         if missing:
             self.skipTest(f"Roihu launchers not installed: {', '.join(missing)}")
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        self.launchers = self.root / SLURM_DIR
+        self.launchers.mkdir(parents=True)
         for script in SCRIPT_NAMES:
-            shutil.copy(ROOT / script, self.root / script)
+            shutil.copy(ROOT / SLURM_DIR / script, self.launchers / script)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.env = os.environ.copy()
@@ -171,7 +174,7 @@ class KrycklanBatchTest(unittest.TestCase):
         }
         for script, (cpus, memory, duration) in requests.items():
             with self.subTest(script=script):
-                directives = (self.root / script).read_text().splitlines()
+                directives = (self.launchers / script).read_text().splitlines()
                 for directive in (
                     '#SBATCH --nodes=1', '#SBATCH --account=project_2000908',
                     '#SBATCH --partition=small', f'#SBATCH --cpus-per-task={cpus}',
@@ -182,7 +185,7 @@ class KrycklanBatchTest(unittest.TestCase):
     def test_medium_job_disables_hdf5_file_locking(self):
         self.executable('python', 'printf "HDF5=%s\\n" "${HDF5_USE_FILE_LOCKING:-unset}"\n')
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan_medium.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan_medium.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -194,7 +197,7 @@ class KrycklanBatchTest(unittest.TestCase):
         self.env['SPAFHY_FOLDER'] = '/incorrect'
         self.executable('sbatch', 'printf "%s|%s|%s\\n" "$SPAFHY_FOLDER" "$SPAFHY_KRYCKLAN_ARRAY" "$*" >> "$SBATCH_RECORD"\n')
         result = subprocess.run(
-            ['bash', str(self.root / 'submit_parallel_krycklan.sh')],
+            ['bash', str(self.launchers / 'submit_parallel_krycklan.sh')],
             cwd=self.bin, env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -210,7 +213,7 @@ class KrycklanBatchTest(unittest.TestCase):
             self.assertIn(f'--chdir={self.root}', args)
             self.assertIn(f'--output={self.root}/logs/%x-%A_%a.out', args)
             self.assertIn(f'--error={self.root}/logs/%x-%A_%a.err', args)
-            self.assertIn(f'run_parallel_krycklan_{size}.slurm.sh', args)
+            self.assertIn(str(self.launchers / f'run_parallel_krycklan_{size}.slurm.sh'), args)
 
     def test_array_combinations_and_catchments_override_dotenv(self):
         (self.root / '.env').write_text(
@@ -225,7 +228,7 @@ class KrycklanBatchTest(unittest.TestCase):
                     self.env['SLURM_ARRAY_TASK_ID'] = str(task)
                     self.env['SLURM_CPUS_PER_TASK'] = str(workers)
                     result = subprocess.run(
-                        ['bash', str(self.root / f'run_parallel_krycklan_{size}.slurm.sh')],
+                        ['bash', str(self.launchers / f'run_parallel_krycklan_{size}.slurm.sh')],
                         env=self.env, text=True, capture_output=True,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
@@ -235,6 +238,7 @@ class KrycklanBatchTest(unittest.TestCase):
                     if size == 'small' and resolution == 160:
                         expected_catchments = '1 2 4 5 6 7'
                     self.assertIn(f'CONFIG={resolution},{streams}', result.stdout)
+                    self.assertIn('ARGS=-m scripts.krycklan.run_parallel_krycklan ', result.stdout)
                     self.assertIn(f'--catchment-nos {expected_catchments} --n-workers {workers}', result.stdout)
 
     def test_individual_small_group_excludes_catchment_3_at_160m(self):
@@ -245,7 +249,7 @@ class KrycklanBatchTest(unittest.TestCase):
                     f'SPAFHY_RESOLUTION=160\nSPAFHY_STREAMS={streams}\n'
                 )
                 result = subprocess.run(
-                    ['bash', str(self.root / 'run_parallel_krycklan_small.slurm.sh')],
+                    ['bash', str(self.launchers / 'run_parallel_krycklan_small.slurm.sh')],
                     env=self.env, text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -256,7 +260,7 @@ class KrycklanBatchTest(unittest.TestCase):
         self.env['SPAFHY_RESOLUTION'] = '+01_60'
         self.executable('python', 'printf "ARGS=%s\\n" "$*"\n')
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan_small.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan_small.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -268,7 +272,7 @@ class KrycklanBatchTest(unittest.TestCase):
             RUN_MODE='subset', CATCHMENT_NOS='3',
         )
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -277,7 +281,7 @@ class KrycklanBatchTest(unittest.TestCase):
     def test_160m_small_group_rejects_non_subset_mode(self):
         (self.root / '.env').write_text('SPAFHY_RESOLUTION=160\nRUN_MODE=all\n')
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan_small.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan_small.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertNotEqual(result.returncode, 0)
@@ -289,7 +293,7 @@ class KrycklanBatchTest(unittest.TestCase):
         self.env['SLURM_CPUS_PER_TASK'] = '7'
         self.executable('python', 'printf "CONFIG=%s,%s ARGS=%s\\n" "$SPAFHY_RESOLUTION" "$SPAFHY_STREAMS" "$*"\n')
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan_small.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan_small.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -299,7 +303,7 @@ class KrycklanBatchTest(unittest.TestCase):
     def test_invalid_array_task_fails(self):
         self.env.update(SPAFHY_KRYCKLAN_ARRAY='1', SLURM_ARRAY_TASK_ID='8')
         result = subprocess.run(
-            ['bash', str(self.root / 'run_parallel_krycklan_small.slurm.sh')],
+            ['bash', str(self.launchers / 'run_parallel_krycklan_small.slurm.sh')],
             env=self.env, text=True, capture_output=True,
         )
         self.assertNotEqual(result.returncode, 0)

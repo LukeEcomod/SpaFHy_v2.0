@@ -8,9 +8,9 @@ from pathlib import Path
 import pandas as pd
 from dotenv import load_dotenv
 
-from model_driver import driver
-from read_runoff import extract_discharge_results_2D, kge, mbe, read_runoff, rmse
-from scripts.create_soil_params import create_soil_params
+from spafhy.model_driver import driver
+from scripts.krycklan.read_runoff import extract_discharge_results_2D, kge, mbe, read_runoff, rmse
+from scripts.preprocessing.create_soil_params import create_soil_params
 
 load_dotenv()
 
@@ -19,7 +19,7 @@ MINIMIZE_METRICS = {'rmse_tot', 'mbe_tot', 'rmse_sbsrf', 'mbe_sbsrf'}
 
 
 def resolve_model_root():
-    return Path(__file__).resolve().parents[1] / 'SpaFHy_RUNS' / 'krycklan'
+    return Path(__file__).resolve().parents[3] / 'SpaFHy_RUNS' / 'krycklan'
 
 
 def read_glue_results(glue_results_csv, soil_type):
@@ -88,7 +88,7 @@ def run_single_simulation(
         plot=False,
     )
 
-    parameters_module = importlib.import_module('parameters_krycklan')
+    parameters_module = importlib.import_module('spafhy.parameters.parameters_krycklan')
     pgen, _, _, _ = parameters_module.parameters(folder, soil_params=psoil)
     dates = pd.date_range(pgen['start_date'], pgen['end_date'])
     spinup_steps = (pd.to_datetime(pgen['spinup_end']) - pd.to_datetime(pgen['start_date'])).days + 1

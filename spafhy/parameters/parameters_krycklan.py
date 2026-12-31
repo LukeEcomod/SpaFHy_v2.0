@@ -40,7 +40,7 @@ def _configure_soil_overrides(soil_params=None):
         return
 
     try:
-        import parameters_krycklan_soil as _sp
+        from . import parameters_krycklan_soil as _sp
 
         if hasattr(_sp, 'org_properties'):
             org_properties = _sp.org_properties

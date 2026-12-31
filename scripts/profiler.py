@@ -29,7 +29,7 @@ def profile(fnc):
 @profile
 def profiler_run(create_ncf=False):
 
-    from model_driver import driver
+    from spafhy.model_driver import driver
 
     outputfile = driver(create_ncf)
 

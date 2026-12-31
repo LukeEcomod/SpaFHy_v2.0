@@ -9,8 +9,8 @@ import time
 from datetime import datetime
 import numpy as np
 import pandas as pd
-from spafhy import SpaFHy
-from iotools import initialize_parameters, initialize_netcdf, initialize_netcdf_spinup, write_ncf, write_ncf_spinup
+from .spafhy import SpaFHy
+from .iotools import initialize_parameters, initialize_netcdf, initialize_netcdf_spinup, write_ncf, write_ncf_spinup
 import matplotlib.pyplot as plt
 import xarray as xr
 import importlib
@@ -67,7 +67,7 @@ def driver(catchment, catchment_no, create_ncf=False, create_spinup=False, outpu
 
     """ set up model """
     running_time = time.time()
-    parameters_module = importlib.import_module(f'parameters_{catchment}')
+    parameters_module = importlib.import_module(f'.parameters.parameters_{catchment}', __package__)
     parameters = parameters_module.parameters
     if psoil is None:
         pgen, _, _, _ = parameters(folder)
@@ -217,12 +217,12 @@ def preprocess_parameters(pgen, catchment, folder='', psoil=None):
     Reading gisdata if applicable and preprocesses parameters
     """
 
-    from iotools import read_bu_gisdata, read_ds_gisdata, read_cpy_gisdata, read_top_gisdata, read_aux_gisdata
-    from iotools import preprocess_budata, preprocess_cpydata, preprocess_topdata
-    from iotools import preprocess_dsdata_vec as preprocess_dsdata
-    #from iotools import preprocess_dsdata
+    from .iotools import read_bu_gisdata, read_ds_gisdata, read_cpy_gisdata, read_top_gisdata, read_aux_gisdata
+    from .iotools import preprocess_budata, preprocess_cpydata, preprocess_topdata
+    from .iotools import preprocess_dsdata_vec as preprocess_dsdata
+    #from .iotools import preprocess_dsdata
 
-    parameters_module = importlib.import_module(f'parameters_{catchment}')
+    parameters_module = importlib.import_module(f'.parameters.parameters_{catchment}', __package__)
 
     # Initialize parameters based on the catchment (calls parameters() without soil_params,
     # which resets module-level org/root/deep_properties to defaults)
@@ -437,7 +437,7 @@ def preprocess_forcing(pgen):
     Creates xarray dataset of forcing data
     """
 
-    from iotools import read_FMI_weather
+    from .iotools import read_FMI_weather
     import xarray as xr
 
     indices = np.array(pgen['forcing_id'],ndmin=2)

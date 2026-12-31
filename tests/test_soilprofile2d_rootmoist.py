@@ -2,9 +2,9 @@ import unittest
 
 import numpy as np
 
-from iotools import preprocess_dsdata_vec
-from parameters_krycklan_soil import deep_properties
-from soilprofile2D import SoilGrid_2Dflow, gwl_Wsto, gwl_Wsto_vectorized, wrc
+from spafhy.iotools import preprocess_dsdata_vec
+from spafhy.parameters.parameters_krycklan_soil import deep_properties
+from spafhy.soilprofile2D import SoilGrid_2Dflow, gwl_Wsto, gwl_Wsto_vectorized, wrc
 
 
 def direct_root_moisture(properties, gwl):

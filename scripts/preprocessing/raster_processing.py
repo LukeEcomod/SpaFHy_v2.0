@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import numpy as np
 from PIL import Image
-from raster_utils import convert_peruskarttarasteri, show_raster, window_from_extent, read_pkrasteri_for_extent
+from scripts.preprocessing.raster_utils import convert_peruskarttarasteri, show_raster, window_from_extent, read_pkrasteri_for_extent
 
 
 # Data dir

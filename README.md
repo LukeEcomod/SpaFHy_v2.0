@@ -6,6 +6,22 @@
  - Option for 2D lateral groundwater flow and groundwater storage
  - Option for TOPMODEL as in SpaFHy v1
 
-### Example for running model and plotting some results
-- See run_example.ipynb
+### Local setup and examples
+
+Activate your conda environment with the model dependencies installed. From
+the repository root, make the checkout importable in that environment:
+
+```bash
+python -m pip install --no-deps -e .
+```
+
+Use the same environment for the notebook kernel. In a root-level `.env`,
+set `SPAFHY_FOLDER` to the absolute path of the repository root (not the
+`spafhy/` package) so the example can find `testcase/`. For the Krycklan
+example, also set `PROJECT_FOLDER` to the directory containing `krycklan/`.
+
+- Import the model driver with `from spafhy.model_driver import driver`.
+- See [the example notebook](examples/run_example.ipynb) and
+  [the parallel Krycklan example](examples/run_example_parallel.ipynb).
+- See [the Roihu guide](README_ROIHU.md) for batch workflows.
 

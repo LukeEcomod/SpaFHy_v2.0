@@ -11,16 +11,18 @@ runs the catchments in one group for one configuration.
 
 ## 1. Prepare the Roihu working directory
 
-Transfer the current Python files to Roihu. Use the current Roihu copies of
-the five batch/submission scripts below; Git no longer tracks them. Back up
-the Roihu scripts outside the checkout before updating an existing clone,
-then restore them to the working directory if the update removes them.
+Use the current repository checkout on Roihu. Use the current Roihu copies of
+the launchers below and place them under `scripts/krycklan/slurm/`. Git ignores
+them. Back up the Roihu scripts outside the checkout before updating an
+existing clone.
 
 - `submit_parallel_krycklan.sh`
 - `run_parallel_krycklan.slurm.sh`
 - `run_parallel_krycklan_small.slurm.sh`
 - `run_parallel_krycklan_medium.slurm.sh`
 - `run_parallel_krycklan_large.slurm.sh`
+- `run_glue_krycklan.sh`
+- `stitch_krycklan.slurm.sh`
 
 In the repository directory on Roihu, configure `.env` with paths appropriate
 to your project. For example, replace the placeholders below:
@@ -57,12 +59,24 @@ command is available, then activates the repository's `.venv` if present.
 It does not activate a conda environment. Ensure that the resulting Python
 environment contains the model's dependencies.
 
+From the repository root, run `python -m pip install --no-deps -e .` once
+with the same Python environment used by Slurm. Set `SPAFHY_FOLDER` to the
+repository root if overriding the default working directory.
+
+When migrating newer Roihu copies, update the submit launcher and the three
+group launchers to find their companion scripts in `scripts/krycklan/slurm/`.
+Keep the repository root as the job working directory for `.env` and logs.
+Invoke the Python workflows with `python -m scripts.krycklan.run_parallel_krycklan`,
+`python -m scripts.krycklan.run_glue_krycklan`, or
+`python -m scripts.krycklan.stitch_krycklan`, keeping the existing arguments
+and Slurm settings.
+
 ## 2. Submit all configurations
 
 From the repository directory on Roihu:
 
 ```bash
-bash submit_parallel_krycklan.sh
+bash scripts/krycklan/slurm/submit_parallel_krycklan.sh
 ```
 
 The launcher creates `logs/` before submitting and prints the Slurm submission
@@ -155,7 +169,7 @@ run the small group, first configure the desired values, then submit:
 
 ```bash
 mkdir -p logs
-sbatch run_parallel_krycklan_small.slurm.sh
+sbatch scripts/krycklan/slurm/run_parallel_krycklan_small.slurm.sh
 ```
 
 Substitute the medium or large script as needed. `logs/` must exist **before**
@@ -174,7 +188,7 @@ for one local run, for example:
 
 ```bash
 SPAFHY_RESOLUTION=40 SPAFHY_STREAMS=5haStreams \
-    python run_parallel_krycklan.py --catchment-no 1
+    python -m scripts.krycklan.run_parallel_krycklan --catchment-no 1
 ```
 
 Set `PROJECT_FOLDER` and, if needed, `SPAFHY_RESULTS_FOLDER` for the local
@@ -185,13 +199,12 @@ catchment and output options.
 
 After the simulation jobs have **completed successfully**, the stitching
 array combines the subcatchment NetCDF files into one file per configuration.
-Transfer `stitch_krycklan.py` and the current `iotools.py` to Roihu. Use the
-Roihu copy of `stitch_krycklan.slurm.sh`, which is also untracked. Include it
+Use the Roihu copy of `stitch_krycklan.slurm.sh`, which is also untracked. Include it
 in the backup before updating an existing clone. From the repository directory:
 
 ```bash
 mkdir -p logs
-sbatch stitch_krycklan.slurm.sh
+sbatch scripts/krycklan/slurm/stitch_krycklan.slurm.sh
 ```
 
 This submits one eight-task array using the same task mapping as above. Each
@@ -206,7 +219,7 @@ older directory layout includes an extra `results` component; pass `--run-dir`
 if that is where the data actually are:
 
 ```bash
-sbatch stitch_krycklan.slurm.sh --run-dir /path/to/SpaFHy_RESULTS/krycklan/results/run_9_2026
+sbatch scripts/krycklan/slurm/stitch_krycklan.slurm.sh --run-dir /path/to/SpaFHy_RESULTS/krycklan/results/run_9_2026
 ```
 
 For each task the input is `<run-dir>/<streams>_<resolution>m/`, searched
@@ -220,21 +233,21 @@ previous output intact. If multiple tasks target the same output concurrently,
 the last successful task to finish replaces the others. Avoid submitting
 overlapping tasks when their inputs or date ranges differ.
 
-The default time slice is the notebook's **2015-04-01 through 2015-09-01**,
+The default time slice is **2014-09-01 through 2015-08-31**,
 inclusive. Override it by passing both dates, for example:
 
 ```bash
-sbatch stitch_krycklan.slurm.sh --start-date 2015-05-01 --end-date 2015-08-31
+sbatch scripts/krycklan/slurm/stitch_krycklan.slurm.sh --start-date 2015-05-01 --end-date 2015-08-31
 ```
 
-The batch script requests one CPU, 64 GB and 32 hours per task on the `small`
+The batch script requests one CPU, 128 GB and 4 hours per task on the `small`
 partition. These are starting values, not measured requirements: the existing
 stitcher allocates full-domain arrays and fine resolutions may need much more
 memory or time. Check `sacct` and adjust with Slurm options where appropriate,
-for example `sbatch --mem=128G --time=48:00:00 stitch_krycklan.slurm.sh`,
+for example `sbatch --time=48:00:00 scripts/krycklan/slurm/stitch_krycklan.slurm.sh`,
 subject to Roihu's partition limits. To limit concurrent tasks, submit with
-`sbatch --array=0-7%2 stitch_krycklan.slurm.sh`; to rerun only specific tasks,
-use e.g. `sbatch --array=3,7 stitch_krycklan.slurm.sh`.
+`sbatch --array=0-7%2 scripts/krycklan/slurm/stitch_krycklan.slurm.sh`; to rerun
+only specific tasks, use e.g. `--array=3,7` instead.
 
 Check `squeue`, `sacct`, and `logs/stitch-krycklan-<array-job-id>_<task-id>.out`
 and `.err` for completion and errors. Tasks use separate temporary directories
@@ -246,5 +259,5 @@ after confirming it is no longer running.
 The Python script can also stitch one configuration locally:
 
 ```bash
-python stitch_krycklan.py --resolution 20 --streams channels --run-dir /path/to/run
+python -m scripts.krycklan.stitch_krycklan --resolution 20 --streams channels --run-dir /path/to/run
 ```

@@ -16,8 +16,8 @@ import numpy as np
 import pandas as pd
 import os
 import matplotlib.pyplot as plt
-from soilprofile2D import gwl_Wsto, gwl_Wsto_vectorized
-from topmodel import twi as twicalc
+from .soilprofile2D import gwl_Wsto, gwl_Wsto_vectorized
+from .topmodel import twi as twicalc
 import re
 import importlib
 import sys
@@ -35,7 +35,7 @@ def initialize_parameters(catchment, folder):
     global pgen, pcpy, pbu, pspd, ptop, aux
 
     # Dynamically import the correct parameters module
-    parameters_module = importlib.import_module(f'parameters_{catchment}')
+    parameters_module = importlib.import_module(f'.parameters.parameters_{catchment}', __package__)
 
     # Initialize the parameters
     pgen, pcpy, pbu, pspd = parameters_module.parameters(folder=folder)

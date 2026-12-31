@@ -10,9 +10,9 @@ import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
 
-from model_driver import driver
-from read_runoff import read_runoff, kge, mbe, rmse
-from scripts.create_soil_params import _KMIN, create_soil_params
+from spafhy.model_driver import driver
+from scripts.krycklan.read_runoff import read_runoff, kge, mbe, rmse
+from scripts.preprocessing.create_soil_params import _KMIN, create_soil_params
 
 load_dotenv()
 
@@ -71,7 +71,7 @@ def run_sample(sample):
         kmax_values=kmax_values, f_values=f_values, write=False, verbose=False, plot=False
     )
 
-    parameters_module = importlib.import_module('parameters_krycklan')
+    parameters_module = importlib.import_module('spafhy.parameters.parameters_krycklan')
     pgen, _, _, _ = parameters_module.parameters(folder, soil_params=psoil)
 
     dates = pd.date_range(pgen['start_date'], pgen['end_date'])
@@ -134,7 +134,7 @@ if __name__ == '__main__':
     if not _runoff_folder or not _runoff_folder.strip():
         raise EnvironmentError('RUNOFF_DATA is not set. Define it in .env or the environment.')
     folder = str(Path(_project_folder) / 'krycklan')
-    resolution = importlib.import_module('parameters_krycklan').reso
+    resolution = importlib.import_module('spafhy.parameters.parameters_krycklan').reso
     catchment_no = 2
     runoff_folder = str(Path(_runoff_folder).expanduser())
 

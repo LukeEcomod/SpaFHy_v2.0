@@ -10,7 +10,7 @@ from unittest import mock
 import numpy as np
 import xarray as xr
 
-import stitch_krycklan
+from scripts.krycklan import stitch_krycklan
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,7 +27,7 @@ class StitchKrycklanTest(unittest.TestCase):
 
     def run_stitch(self, *args):
         return subprocess.run(
-            [sys.executable, str(ROOT / 'stitch_krycklan.py'), *args],
+            [sys.executable, '-m', 'scripts.krycklan.stitch_krycklan', *args],
             cwd=self.root, env=self.env, text=True, capture_output=True,
         )
 
@@ -74,7 +74,7 @@ class StitchKrycklanTest(unittest.TestCase):
         self.create_inputs('channels_20m')
         self.create_inputs('channels_40m')
         commands = [
-            [sys.executable, str(ROOT / 'stitch_krycklan.py'), '--array-task-id', str(task),
+            [sys.executable, '-m', 'scripts.krycklan.stitch_krycklan', '--array-task-id', str(task),
              '--run-dir', str(self.root)]
             for task in (0, 1)
         ]
@@ -146,19 +146,22 @@ class StitchKrycklanTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('No NetCDF files found', result.stderr)
 
-    def test_date_defaults_match_notebook(self):
+    def test_default_dates_cover_full_water_year(self):
         original = sys.argv
         self.addCleanup(setattr, sys, 'argv', original)
         sys.argv = ['stitch_krycklan.py', '--resolution', '20', '--streams', 'channels']
         args = stitch_krycklan.parse_args()
-        self.assertEqual(args.start_date.isoformat(), '2015-04-01')
-        self.assertEqual(args.end_date.isoformat(), '2015-09-01')
+        self.assertEqual(args.start_date.isoformat(), '2014-09-01')
+        self.assertEqual(args.end_date.isoformat(), '2015-08-31')
 
     def test_slurm_array_passes_task_and_user_arguments(self):
-        script = ROOT / 'stitch_krycklan.slurm.sh'
+        script_path = Path('scripts/krycklan/slurm/stitch_krycklan.slurm.sh')
+        script = ROOT / script_path
         if not script.is_file():
             self.skipTest(f'Roihu launcher not installed: {script.name}')
-        shutil.copy(script, self.root)
+        launcher = self.root / script_path
+        launcher.parent.mkdir(parents=True)
+        shutil.copy(script, launcher)
         binary = self.root / 'bin'
         binary.mkdir()
         fake_python = binary / 'python'
@@ -171,12 +174,16 @@ class StitchKrycklanTest(unittest.TestCase):
         )
         self.env.pop('SPAFHY_FOLDER', None)
         result = subprocess.run(
-            ['bash', str(self.root / 'stitch_krycklan.slurm.sh'),
+            ['bash', str(launcher),
              '--run-dir', '/data/run folder', '--start-date', '2015-05-01'],
             cwd=self.root, env=self.env, text=True, capture_output=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('--array-task-id 2 --run-dir /data/run folder --start-date 2015-05-01', result.stdout)
+        self.assertIn(
+            'PYTHON=-u -m scripts.krycklan.stitch_krycklan'
+            ' --array-task-id 2 --run-dir /data/run folder --start-date 2015-05-01',
+            result.stdout,
+        )
 
 
 if __name__ == '__main__':

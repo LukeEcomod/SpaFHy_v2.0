@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +29,7 @@ DEFAULT_CATCHMENT_NOS = np.array([
 def resolve_spafhy_folder(spafhy_folder_arg: str | None) -> Path:
     spafhy_folder = spafhy_folder_arg or os.getenv('SPAFHY_FOLDER')
     if spafhy_folder is None:
-        return Path(__file__).resolve().parent
+        return Path(__file__).resolve().parents[2]
     return Path(spafhy_folder).expanduser().resolve()
 
 
@@ -57,7 +56,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description='Run SpaFHy Krycklan simulations.')
     parser.add_argument('--catchment', default='krycklan', help='Catchment name, defaults to krycklan.')
     parser.add_argument('--project-folder', help='Folder that contains the catchment run data.')
-    parser.add_argument('--spafhy-folder', help='Folder that contains the SpaFHy source code.')
+    parser.add_argument('--spafhy-folder', help='SpaFHy repository root to use as the working directory.')
     parser.add_argument('--n-workers', type=int, help='Cap the multiprocessing pool size.')
 
     selection = parser.add_mutually_exclusive_group()
@@ -86,9 +85,7 @@ def main():
         os.environ['SPAFHY_N_WORKERS'] = str(args.n_workers)
 
     os.chdir(spafhy_folder)
-    sys.path.insert(0, str(spafhy_folder))
-
-    from model_driver import parallel_driver
+    from spafhy.model_driver import parallel_driver
 
     folder = project_folder / args.catchment
     folder.mkdir(parents=True, exist_ok=True)

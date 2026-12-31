@@ -8,9 +8,9 @@ Created on Fri Oct 28 16:18:57 2016
 
 import numpy as np
 import pandas as pd
-from canopygrid import CanopyGrid
-from topmodel import Topmodel_Homogenous as Topmodel
-from soilprofile2D import SoilGrid_2Dflow as SoilGrid
+from .canopygrid import CanopyGrid
+from .topmodel import Topmodel_Homogenous as Topmodel
+from .soilprofile2D import SoilGrid_2Dflow as SoilGrid
 
 eps = np.finfo(float).eps  # machine epsilon
 
@@ -106,9 +106,9 @@ class SpaFHy():
 
         """--- initialize BucketGrid ---"""
         if pgen.get('overland_flow', False):
-            from bucketolfgrid import BucketOLFGrid as BucketGrid
+            from .bucketolfgrid import BucketOLFGrid as BucketGrid
         else:
-            from bucketgrid import BucketGrid
+            from .bucketgrid import BucketGrid
         self.bu = BucketGrid(pbu, pgen['org_drain'], self.explicit_rootzone)
 
         """--- initialize CanopyGrid ---"""

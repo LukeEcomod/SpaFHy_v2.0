@@ -74,7 +74,7 @@ def main():
     print(f'Output: {output_file}', flush=True)
     print(f'Dates (inclusive): {args.start_date} to {args.end_date}', flush=True)
 
-    from iotools import stitch_result_nc_files
+    from spafhy.iotools import stitch_result_nc_files
 
     with tempfile.TemporaryDirectory(prefix=f'.stitch-{configuration}-', dir=output_dir) as temp_dir:
         staged_output = Path(temp_dir) / output_file.name

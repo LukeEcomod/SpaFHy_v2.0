@@ -2,10 +2,10 @@ import os
 import itertools
 import numpy as np
 import pandas as pd
-from scripts.create_soil_params import create_soil_params
+from scripts.preprocessing.create_soil_params import create_soil_params
 from pathlib import Path
-from model_driver import parallel_driver
-from read_runoff import read_runoff, kge, rmse, mbe, extract_discharge_results_2D
+from spafhy.model_driver import parallel_driver
+from scripts.krycklan.read_runoff import read_runoff, kge, rmse, mbe, extract_discharge_results_2D
 import matplotlib.pyplot as plt
 from dotenv import load_dotenv
 load_dotenv()
@@ -16,7 +16,7 @@ def resolve_model_root():
     project_folder = os.getenv('PROJECT_FOLDER')
     if project_folder:
         return Path(project_folder) / 'krycklan'
-    return Path(__file__).resolve().parents[1] / 'SpaFHy_RUNS' / 'krycklan'
+    return Path(__file__).resolve().parents[3] / 'SpaFHy_RUNS' / 'krycklan'
 
 if __name__ == '__main__':
     folder = str(resolve_model_root())

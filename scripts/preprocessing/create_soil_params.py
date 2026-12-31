@@ -7,7 +7,7 @@ from the parameter definitions below.
 
 Usage:
     python create_soil_params.py                    # uses default parameters
-    from create_soil_params import create_soil_params
+    from scripts.preprocessing.create_soil_params import create_soil_params
     create_soil_params(kmax_values={...}, kmin_values={...}, f_values={...})  # override for calibration
 
 Output:
@@ -15,16 +15,12 @@ Output:
 """
 
 from pathlib import Path
-import sys
 import numpy as np
 
 # ── Paths ──────────────────────────────────────────────────────────────────────
-scripts_folder = Path(__file__).parent
-project_root   = scripts_folder.parent
-sys.path.insert(0, str(project_root))
-sys.path.insert(0, str(scripts_folder))
+project_root = Path(__file__).resolve().parents[2]
 
-from soil_helpers import (
+from scripts.preprocessing.soil_helpers import (
     discretized_depths, round_sig, expand_pf_layers,
     deep_properties_function_text, org_properties_function_text, root_properties_function_text,
     wrc, plot_ksat_profiles,
