@@ -389,6 +389,8 @@ class SoilGrid_2Dflow(object):
             are time-weighted averages over the sub-steps; depth-type
             keys (return_flow, transpiration) are summed; all other keys
             reflect the state at the end of the full timestep.
+            Ditch and lake runoff are reported as zero at lake interiors
+            inside the catchment so spatial means use the full catchment area.
         """
         self.tmstep += 1
 
@@ -430,6 +432,11 @@ class SoilGrid_2Dflow(object):
         # to the correctly-summed full-timestep total to avoid silently
         # dropping the earlier sub-steps' return flow from the water balance
         self.qr = combined['return_flow'] * 1e-3
+
+        lake_cells = (self.lake_interior == 1) & np.isfinite(self.deep_id)
+        if np.any(lake_cells):
+            combined['netflow_to_ditch'][lake_cells] = 0.0
+            combined['netflow_to_lake'][lake_cells] = 0.0
 
         if overall_min_dt < dt:
             print(f'  Timestep {self.tmstep}: dt={dt:.5f} d required sub-stepping down to '

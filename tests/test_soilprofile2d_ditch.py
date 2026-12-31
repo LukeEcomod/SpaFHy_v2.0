@@ -56,6 +56,32 @@ def make_model(gwl, elevation, streams, lakes=None, cellwise=False, deep_id=None
     })
 
 
+class LakeRunoffOutputTest(unittest.TestCase):
+    def test_in_domain_lake_interior_counts_as_zero_runoff(self):
+        shape = (5, 5)
+        gwl = np.full(shape, -0.1)
+        lakes = np.zeros(shape)
+        lakes[1:4, 1:4] = -0.333
+        lakes[0, 0] = -0.333
+        deep_id = np.ones(shape)
+        deep_id[0, 0] = np.nan
+        zeros = np.zeros(shape)
+
+        for boundary, lake_flux_key in (('Cauchy', 'netflow_to_lake'),
+                                        ('Dirichlet', 'netflow_to_ditch')):
+            with self.subTest(boundary=boundary):
+                model = make_model(gwl, zeros, zeros, lakes=lakes, deep_id=deep_id,
+                                   ditch_boundary=boundary)
+                results = model.run_timestep(1.0, zeros, zeros)
+
+                self.assertGreater(results[lake_flux_key][1, 2], 0.0)
+                for key in ('netflow_to_ditch', 'netflow_to_lake'):
+                    self.assertEqual(results[key][2, 2], 0.0)
+                    self.assertTrue(np.isnan(results[key][0, 0]))
+                self.assertTrue(np.isnan(results['ground_water_level'][2, 2]))
+                self.assertTrue(np.isnan(results['water_closure'][2, 2]))
+
+
 class DirichletLateralFlowTest(unittest.TestCase):
     def test_fractional_step_reports_net_inflow_as_daily_rate(self):
         gwl = np.full((3, 3), -1.0)
